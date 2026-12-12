@@ -1,12 +1,14 @@
 # 06 · 域层：Evidence 与错误代数
 
+> 版本基线同 [00 §9](00-docs-style-guide.md#9-版本基线)（提交 `ba5e4b5ce040adcafa42dce0c127cc1ae8dd08be`，`rea-agents@7.0.0`）；本篇锚点已于 2026-12-12 按当前工作区源码复核（anchor-check issues: 0）。
+
 > 第四层（`src/domain/`）之证据与失败篇。本篇讲两件事：**一份事实如何被类型系统固化为 Evidence**（身份、三态、封存），以及**一次失败如何被组织成可投影、可组合的错误代数**（tag→code→category、cleanup 并存）。边界澄清：Evidence 的「传输与落盘」在 contracts/CLI 层，本篇只讲域内定义；01 篇已给出域层纯度统计（无 `node:fs`/`child_process`），本篇不重复，只在其上加深机制。
 
 ## 0 速览
 
-1. Evidence 的 `evidence_id` 是**语义内容的 SHA-256 摘要**，不是随机号：`src/domain/evidence.ts 函数：computeEvidenceId 偏移：+1` 直接对 `evidenceSemanticContent` 取摘要；`caller_input_path`、`subject.name/local_path` 被排除在语义之外（`src/domain/evidence.ts 函数：evidenceSubjectIdentity 偏移：+4~+6` 只保留 digest/format/architecture）。
+1. Evidence 的 `evidence_id` 是**语义内容的 SHA-256 摘要**，不是随机号：`src/domain/evidence.ts 函数：computeEvidenceId 偏移：+1` 直接对 `evidenceSemanticContent`（同文件 `函数：evidenceSemanticContent 偏移：+0`）取摘要；`caller_input_path` / `caller_input_paths` / `provider_selection` 在 schema 上标成 `.exactOptional()` 并各自带 `.describe(...)` 说明「不属于语义身份」，subject 侧的 name/local_path 由 `Type：subjectIdentitySchema`（同文件 `Const：subjectIdentitySchema`）限定为 digest/format/architecture。
 2. 观察/推导/未知三态**不是散落的字段约定，而是三个正交的类型轴**：`confidence ∈ observed|derived|inferred`（`src/domain/evidence.ts Const：evidenceBaseSchema` 内 `confidence` 枚举）、`relationship_coverage` 的 complete/partial/unknown 判别联合（`src/domain/relationshipCoverage.ts Const：relationshipCoverageSchema`）、残差未知 `ResidualUnknown` 的独立状态机（`src/domain/residualUnknown.ts`）。
-3. 错误代数实际形状：**27 个 `_tag` → 20 个投影 code → 10 个 category**，映射函数是「7 个特化 tag 走 `instanceof` 链 + 其余 tag 走 `satisfies` 全覆盖表」（`src/domain/analysisErrorProjection.ts 函数：underlyingErrorCode 偏移：+28`、`函数：staticErrorCode 偏移：+11`）。
+3. 错误代数实际形状：**21 个域 `_tag`（另有 provider 自有 tag，如 Hopper 一族）→ 23 个投影 code → 10 个 category**。tag 全集在 `src/domain/analysisErrorBase.ts`（`Const：ANALYSIS_ERROR_TAGS`、`函数：isAnalysisErrorTag 偏移：+0`、provider 侧 `Type：ProviderErrorTag` 与 `函数：providerErrorTag`）；code/category 的对外契约在 `src/domain/analysisErrorProjectionSchema.ts`（`Const：categorySchema` 10 值、discriminated union `projectedErrors` 23 个 code）。映射函数是「8 个特化 tag 走 `switch` 守卫（漏一个分支就 `TypeError`）+ 其余 tag 走 `satisfies` 全覆盖表」：`src/domain/analysisErrorClassification.ts 函数：staticClassification 偏移：+7~+15`、表 `Const：STATIC_ERROR_CLASSIFICATIONS`、入口 `函数：classifyAnalysisError 偏移：+0`。
 4. cleanup 失败与主失败**并存于同一个投影**：`code = cleanupIncomplete ? "cleanup_incomplete" : underlyingCode`（`src/domain/analysisErrorProjection.ts 函数：projectError 偏移：+29`），底层 code 不丢失而是进 `details.cleanup.execution_failure`；组合由 `src/domain/analysisErrorCleanup.ts 函数：analysisErrorWithCleanupFailure 偏移：+11`（`AggregateError`）构造。
 5. 确定性摘要依赖一整套规范化机制：流式 SHA-256 + RFC 8785 键序（`src/domain/canonicalDigest.ts 函数：emitCanonical 偏移：+41` 用 `Object.keys(value).sort()`），数值精度用「拼写+回写双检」保（`src/domain/exactJsonNumber.ts 函数：isExactJsonNumber 偏移：+4~+7`）。
 6. 预算不变量分两类：**有上限的资源**（`src/domain/analysisResourceLimits.ts` 的常量族）与**明确拒绝人为上限的工作流集合**（`src/domain/unboundedWorkflowCollections.test.ts`，无同名生产模块，测试即不变量载体，见 §6）。
@@ -36,21 +38,21 @@
 
 ## 2 Evidence 到底是什么
 
-### 2.1 十七个字段，一条语义分界线
+### 2.1 二十个字段，一条语义分界线
 
-`evidenceBaseSchema`（`src/domain/evidence.ts Const：evidenceBaseSchema`）是一个 `z.object({...}).strict()`（该文件未用 `z.strictObject` 简写，而 `evidenceBundleSchema` 用了），字段清单固定为 17 项：`evidence_id / subject / provider / analysis_profile / predicate_type / operation / parameters / caller_input_path / raw_result / normalized_result / confidence / authority / environment / limitations / relationship_coverage / locations / evidence_links`。其中 `subject.format` 由 `Const：subjectFormatSchema`（约 30 个值的 `z.enum`）限定，`Const：evidenceLocationSchema` 的 location 只有 5 种形态（address、address-range、artifact-path、file-offset、file-offset-range）。
+`evidenceBaseSchema`（`src/domain/evidence.ts Const：evidenceBaseSchema`）是一个 `z.object({...}).strict()`，字段清单固定为 20 项：`evidence_id / evidence_format / subject / provider / analysis_profile / predicate_type / operation / parameters / caller_input_path / caller_input_paths / provider_selection / raw_result / normalized_result / confidence / authority / environment / limitations / relationship_coverage / locations / evidence_links`。其中 subject 的身份部分由 `Const：subjectIdentitySchema`（同文件，带 `superRefine` 校验 selection 与 format 匹配）限定，`Const：evidenceLocationSchema` 的 location 只有 5 种形态（address、address-range、artifact-path、file-offset、file-offset-range）。
 
-语义分界线写在 schema 自己身上：`caller_input_path` 的 `.describe("Verbatim direct-request path; not part of semantic identity.")`。也就是说「你用哪个路径请求的」是宿主展示事实，不是证据承诺。同一分界由 `函数：evidenceSubjectIdentity 偏移：+4~+6` 执行——subject 进摘要的部分只有 `digest`、`format`、`architecture`，`name` 与 `local_path` 被剔除。
+语义分界线写在 schema 自己身上：`caller_input_path` 的 `.exactOptional().describe("Verbatim direct-request path; not part of semantic identity.")`。也就是说「你用哪个路径请求的」是宿主展示事实，不是证据承诺。同一分界由 `函数：evidenceSemanticContent 偏移：+0` 执行——它只把 `evidence.subject.identity` 与 14 个语义字段送进摘要，`subject.name` / `subject.local_path` 与三个 `.exactOptional()` 请求侧字段都不参与。
 
 authority 词表是域内一等枚举（`Const：evidenceAuthoritySchema`）：`shipped-artifact`（出厂工件）、`controlled-replay`（受控回放）、`historical-reference`（历史参考）、`external-service`（外部服务）、`analyst-inference`（分析者推断）。它回答「这个事实从哪个信任层来」，与 `confidence`（这个事实离观察多远）正交。
 
 ### 2.2 ID = 语义摘要：生成路径与兼容路径
 
-`createEvidence` 的流程：先 `normalizeEvidenceObservation`（`src/domain/evidence.ts 函数：normalizeEvidenceObservation 偏移：+30` 默认 `predicate_type "rea.analysis"`、`偏移：+36` 默认 `authority "shipped-artifact"`），再 `函数：createEvidence 偏移：+13` 调 `computeEvidenceId(normalized)`。当 `target === undefined`（没有可绑定主体）时，规范化器注入一条 limitation（`函数：normalizeEvidenceObservation 偏移：+38~+41`：`subjectUnavailableReason ?? "Artifact identity is unavailable for this observation."`）——「保留部分事实与有意义的失败原因」在这里的落地是：**缺主体不丢记录，而是把缺主体的原因写进 limitations**。
+`createEvidence` 的流程：先 `normalizeEvidenceObservation`（`src/domain/evidence.ts 函数：normalizeEvidenceObservation 偏移：+6~+24`：`evidenceEnvelopeForAdmission` 造壳 → 按结果是否已是 immutable snapshot 选 `immutableResultEvidenceSchema` 或 `evidenceSchema` → `selectedSchema.parse(envelope)`），再 `函数：createEvidence 偏移：+14` 调 `computeEvidenceId(normalized)`。默认值不在规范化器而在 `函数：evidenceEnvelopeForAdmission 偏移：+27`（`predicate_type: observation.predicateType ?? ANALYSIS_EVIDENCE_PREDICATE`）与 `偏移：+35~+37`（`authority: observation.authority ?? (subject.identity.kind === "unknown" ? "analyst-inference" : "shipped-artifact")`，注释「Only a subject that names an identified target can support shipment authority; an unknown target names no artifact and claims none」）。没有可绑定主体时记录不丢：`Const：subjectSchema` 允许 `unknownTargetIdentitySchema`，消费者把缺主体的原因写进 limitations（例 `src/application/WebNetworkCaptureService.ts` 的 `subjectUnavailableReason`，在 digest 被标敏感时追加）——「保留部分事实与有意义的失败原因」在这里的落地是：**缺主体不丢记录，而是把缺主体的原因写进 limitations、并把 authority 降到 analyst-inference**。
 
 两条生成路径共享同一语义核：普通路径同步取摘要（`函数：createEvidence 偏移：+13`）；协作路径 `函数：createImmutableEvidenceSteps 偏移：+5` 先要求 `isImmutableJsonSnapshot(observation.result)` 否则抛 `TypeError`，随后 `yield* canonicalJsonDigestSteps(...)` 分步计算同一个 `ev_${digest}`。
 
-兼容细节：`函数：usesPre66NullCoverageIdentity 偏移：+6` 识别 6.6 版之前「删除 relationship_coverage 后取摘要」的旧 ID，**只用于诊断旧 bundle，绝不改写**（`src/domain/evidenceBundle.ts 函数：authenticateBundle` 一路拒绝非规范形态）。
+兼容细节：Evidence 身份承诺的是 `Const：EVIDENCE_FORMAT_REVISION = 2`（`src/domain/evidenceFormat.ts`，`Const：evidenceFormatSchema` 对旧 revision 直接报「evidence_format must be 2」加 recreate 指引）。持久化侧只保留一条「不改动已提交 ID」的读侧放宽：`src/domain/relationshipCoverage.ts Const：evidenceRelationshipCoverageSchema`（注释「Format-2 records written before `limited_directions` became required on live provider replies… Keeping it optional here preserves saved investigations and their committed `evidence_id`s until `EVIDENCE_FORMAT_REVISION` advances」），活体回复仍由 `Const：relationshipCoverageSchema` 严格校验、必要时经 `函数：withRequiredLimitedDirections` 补齐。（6.6 之前「删 relationship_coverage 取摘要」的旧 ID 识别代码在当前工作区已不存在。）整束校验一路拒绝非规范形态：`src/domain/evidenceBundle.ts 函数：authenticateBundle`（重复 record → `DuplicateEvidenceRecordError`；逐条 `authenticateParsedEvidence` 的 ZodError 被重挂到 `records[index]` 路径；与 canonical 重建逐段做 `equalJsonText` 比对）、对外入口 `函数：authenticateParsedEvidenceBundle`。
 
 schema 也分认证层级：`Const：evidenceSchema` 只做 base + analysis-profile/provider 一致性 refine；`Const：authenticatedEvidenceSchema` 在 parse 时**重算摘要**，不匹配即报 "Evidence semantic identifier does not match its record"，旧 pre-6.6 ID 在此处得到专属文案「re-exporting the old bundle cannot update its identity」。[推导] 设计意图明确：「ID 与内容一致」不是构造器担保，而是每个外来入口的强制关卡——`createEvidence` 的产物天然一致，外来的必须过闸。
 
@@ -94,49 +96,52 @@ revise 精炼把集合级不变量焊在 schema 上（`src/domain/residualUnknow
 
 ## 4 错误代数：实际形状
 
-### 4.1 27 个 tag
+### 4.1 21 个域 tag + provider 自有 tag
 
-`src/domain/analysisErrorBase.ts Const：ANALYSIS_ERROR_TAGS` 是 27 项定长清单（Analysis 族 10 项，Provider/Browser/Artifact/Process/Evidence 族 7 项，UnknownRegistry/Configuration/NoBinaryOpen/BinaryTarget 族 4 项，Hopper 族 6 项——按源文件行序逐数得 27）。每个 `AnalysisError` 子类以 `abstract readonly _tag: AnalysisErrorTag` 判别（同文件 `Class：AnalysisError`）。`AnalysisPartialObservation` 是 37 员的具名类型联合（同文件 `Type：AnalysisPartialObservation`，成员含 `CutterBridgeDiscovery`、`WebNetworkCapture`、`FirmwarePartialObservation`、裸 `Evidence` 等），`retainPartialObservation`（同文件 `函数：retainPartialObservation 偏移：+1`，`??=` 保证首个观察不被后来的失败覆写）把它挂在错误上——「保留部分事实」在错误类型上的落点就是这个字段。
+`src/domain/analysisErrorBase.ts Const：ANALYSIS_ERROR_TAGS`（声明 :31）是 **21 项**定长清单（Analysis 族 10 项：AnalysisProtocolError/AnalysisInputError/AnalysisAccessDeniedError/AnalysisArtifactChangedError/AnalysisOutputError/AnalysisCapabilityUnavailableError/AnalysisTargetFailureError/AnalysisCancelledError/AnalysisTimeoutError/AnalysisResourceConstraintError；Provider/Browser/Artifact/Process/Evidence 族 7 项：ProviderSelectionError/ProviderAdapterError/BrowserObservationError/ArtifactOperationError/ProcessCaptureError/EvidenceIntegrityError/EvidenceFileError；其余 4 项：UnknownRegistryError/ConfigurationError/NoBinaryOpenError/BinaryTargetError）。tag 全集由 `(typeof ANALYSIS_ERROR_TAGS)[number]` 派生（`Type：AnalysisErrorTag`），并有 `函数：isAnalysisErrorTag` 与 `函数：domainErrorTag`（provider 自有错误返回 `undefined`）两个守门；provider 侧另有一套 branded tag：`Type：ProviderErrorTag` 与 `函数：providerErrorTag`（Hopper 一族 6 个定义在 `src/hopper/HopperErrors.ts`，不在本清单内）。每个 `AnalysisError` 子类以 `abstract readonly _tag: AnalysisErrorTag` 判别（同文件 `Class：AnalysisError`，声明 :279）。`AnalysisPartialObservation`（同文件 `Type：AnalysisPartialObservation`，声明 :739）是 **76 员**的类型联合（成员含 `CutterBridgeDiscovery`、`WebNetworkCapture`、`WebSourceMapReport`、内联的 `omitted-observation` / `unretained-evidence` / `retained-evidence` 三形、以及裸 `Evidence`），`retainPartialObservation`（同文件 `函数：retainPartialObservation 偏移：+1`，`??=` 保证首个观察不被后来的失败覆写）把它挂在错误上——「保留部分事实」在错误类型上的落点就是这个字段。
 
 ### 4.2 投影：tag → code → category
 
 ```mermaid
 flowchart LR
-  T[error._tag\n27 个 tag] --> U{underlyingErrorCode}
-  U -- "7 个特化 tag\ninstanceof 链" --> C1[特化 code\n如 BinaryTargetError→\ninvalid_request/target_unavailable/access_denied]
-  U -- "其余 tag\nstaticErrorCode 表" --> C2[STATIC_ERROR_CODES\nsatisfies 全覆盖]
-  C1 --> K{cleanupIncomplete?}
+  T[error._tag\n21 个域 tag\n+ provider 自有 tag] --> O{ownPresentation?}
+  O -- "provider 自带 code/category/retry" --> C3[own code]
+  O -- 无 --> U{classifyAnalysisError}
+  U -- "8 个特化 tag\nswitch 守卫→TypeError" --> C1[特化表\nBINARY_TARGET_ / ARTIFACT_OPERATION_ /\nBROWSER_OBSERVATION_ / PROVIDER_SELECTION_ …]
+  U -- "其余 tag\nSTATIC_ERROR_CLASSIFICATIONS" --> C2[satisfies 全覆盖表]
+  C3 --> K{cleanupIncomplete?}
+  C1 --> K
   C2 --> K
-  K -- 是 --> CI[code=cleanup_incomplete\n底层 code 进\ndetails.cleanup.execution_failure]
+  K -- 是 --> CI[code=cleanup_incomplete\n底层 code 进\ndetails.execution_failure]
   K -- 否 --> OUT[code=underlyingCode]
-  CI --> P[AnalysisErrorProjection\n20 code × 10 category\n+ retryable + remediation]
+  CI --> P[AnalysisErrorProjection\n23 code × 10 category\n+ retry_class + remediation]
   OUT --> P
 ```
 
-图节点全部对应源码：`src/domain/analysisErrorProjection.ts 函数：underlyingErrorCode 偏移：+18`（BinaryTargetError 三分支：`constraint === "load_selection_rejected"` → invalid_request；无 systemCode → target_unavailable；否则 access_denied）、`偏移：+28`（`return staticErrorCode(error._tag)` 兜底）；`函数：staticErrorCode 偏移：+4~+11` 对 7 个特化 tag（ArtifactOperationError、BinaryTargetError、BrowserObservationError、EvidenceFileError、ProcessCaptureError、ProviderSelectionError、UnknownRegistryError）抛 `TypeError("Unhandled specialized analysis error")`——表与 instanceof 链的分工是**编译期强制**的：`Const：STATIC_ERROR_CODES` 尾随 `as const satisfies Readonly<Record<Exclude<AnalysisErrorTag, 特化集合>, code>>`，新增 tag 不配 code 就编译不过。
+图节点全部对应源码：classification 层的旧函数 underlyingErrorCode 已不存在，底层 code 由 `src/domain/analysisErrorClassification.ts 函数：classifyAnalysisError 偏移：+0` 给出——`偏移：+3~+4` 先取 `error.ownPresentation()`（provider 自有错误自带 code/category/retry），`偏移：+9~+10` 对 `AnalysisCapabilityUnavailableError`（retry 非 never）走 `函数：availableLaterCapability`，`偏移：+11~+14` 对 `AnalysisTargetFailureError` 走 `函数：kindClassification`（BinaryTargetError 的三分支已在 `函数：binaryTargetClassification`：先取 `BINARY_TARGET_CLASSIFICATIONS[constraint]`，`readPermissionDenied` 且 `constraint !== "load_selection_rejected"` 时把 code 换成 `access_denied`；`load_selection_rejected` 行本身是 `classified("invalid_request","invalid_input","change_first")`），另覆盖 ProviderSelectionError / BrowserObservationError / ArtifactOperationError（`limit` 且有准入事实 → `ARTIFACT_ADMISSION_LIMIT`）等分支；`src/domain/analysisErrorProjection.ts 函数：underlyingErrorCode 偏移：+4~+6`（同一函数只剩这一条特例：`ProcessCaptureError` 且 cleanup 未决 → `cleanup_incomplete`，否则 `classifyAnalysisError(error).code`）。特化 tag 的「不许走静态表」由 `函数：staticClassification 偏移：+7~+15` 的 `switch` 强制（8 个 tag 直接 `throw new TypeError(\`Unhandled specialized analysis error: ${tag}\`)`），其余 tag 取 `STATIC_ERROR_CLASSIFICATIONS[tag]`（`偏移：+18`）。表与 switch 的分工是**编译期强制**的：`Const：STATIC_ERROR_CLASSIFICATIONS` 尾随 `as const satisfies Readonly<Record<Exclude<AnalysisErrorTag, SpecializedErrorTag>, AnalysisErrorClassification>>`（`偏移：+59`，`SpecializedErrorTag` 是同文件非导出类型 :68），新增 tag 不配分类就编译不过。
 
-`projectError` 的关键行：`src/domain/analysisErrorProjection.ts 函数：projectError 偏移：+5`（先 `resolvedAnalysisError` 剥掉已确认 cleanup 的壳）、`偏移：+29`（cleanup 覆盖 code）、`偏移：+66~+72`（`partial_observation` 进 details；已是 immutable snapshot 就不再 parse 拷贝）、`偏移：+79~+85`（retryable = 5 个静态 code ∪ CapabilityUnavailable.retryable ∪ resource_constraint 的条件式重试，`Const：RETRYABLE_CODES` 为 artifact_changed/provider_timeout/cancelled/revision_conflict/provider_unavailable）。投影终形的 code/category 清单见 `Type：AnalysisErrorProjection`（20 code、10 category，逐字抄自联合）。
+`projectError` 的关键行：`src/domain/analysisErrorProjection.ts 函数：projectError 偏移：+10`（先 `resolvedAnalysisError` 剥掉已确认 cleanup 的壳）、`偏移：+11~+18`（诊断来源沿 `cleanupPrimary` 找第一份自带 diagnostics 的错误，组合层的另一份另存为 `cleanup_history`）、`偏移：+70~+74`（`assertKnownAnalysisError(error)` → `primaryAnalysisError` → `underlyingErrorCode(primary)` → `const code = error.cleanupIncomplete ? "cleanup_incomplete" : underlyingCode`）、`偏移：+181~+187`（`error.cleanupRetry` 决定 `recovery` 走 `cleanupRetryRecovery` 还是 `errorRecovery`，并取 `retryClass = analysisErrorRetry(error)`）、`偏移：+214~+215`（`retryable: retryClass === "same_call"` 与 `retry_class` 成对出现——注释「`retryable` keeps its contract meaning: the unchanged request may succeed. Only the producer's retry class says so」）。旧的静态 code 白名单 RETRYABLE_CODES 已不存在：可重试性改由 `函数：analysisErrorRetry 偏移：+2~+4` 推导——注释「Owned resources that are still unreleased must settle before the request can run again, so no failure with incomplete cleanup is `same_call`」，实现即 `retry === "same_call" && error.cleanupIncomplete ? "change_first" : retry`。投影终形的 code/category 清单见 `Type：AnalysisErrorProjection`（23 code、10 category，逐字抄自 `src/domain/analysisErrorProjectionSchema.ts` 的 union）。
 
-`details` 的组装（同一函数 `偏移：+31~+57`）把三种因果分开装：`cleanup_report` 沿 `cleanupPrimary` 链取第一份存在的报告（`偏移：+18~+24`）；有 `diagnostics` 时同时保留主错误自己的 `provider_diagnostics`（`偏移：+38~+43`）；组合层的诊断另存为 `cleanup_history`（`偏移：+44~+46`）；cleanup 未决时 `cleanup.resources` 与 `execution_failure`（底层 code）成对写入（`偏移：+47~+57`）。[推导] 同一投影同时携带主因、次因与资源清单且互不合并，是「宁可并存不覆盖」原则在 details 层的体现。
+`details` 的组装（同一函数 `偏移：+116~+153`）把三种因果分开装：`cleanup_report`（`偏移：+116~+118`，报告本身沿 `cleanupPrimary` 链取第一份存在的，注释「A finalizer can add a report above the semantic primary…」）；有 `diagnostics` 时同时保留主错误自己的 `provider_diagnostics`（`偏移：+119~+125`）；组合层的诊断另存为 `cleanup_history`（`偏移：+127~+129`）；cleanup 未决时 `cleanup: "incomplete"`、`resources`、`cleanup_reason` 与 `execution_failure: primaryDetails?.execution_failure ?? underlyingCode` 成对写入（`偏移：+131~+140`）；`captured_output`（`偏移：+142~+147`）与 `partial_observation`（`偏移：+149~+153`，已是 immutable snapshot 就不再 parse 拷贝）。`remediation.action` 由三段拼成，cleanup 未决时多插一段 `cleanupRetryRemediation(cleanupRetry)`（`偏移：+216~+221`）。[推导] 同一投影同时携带主因、次因与资源清单且互不合并，是「宁可并存不覆盖」原则在 details 层的体现。
 
 ### 4.3 cleanup 失败如何与主失败并存
 
-组合构造函数 `analysisErrorWithCleanupFailure(primary, cleanup)`（`src/domain/analysisErrorCleanup.ts`，在 `函数：analysisErrorWithCleanupFailure 偏移：+6` 处构造一个新的 `ProviderAdapterError`）；`cleanupIncomplete:true` 不是手写的——基类构造把该标志定义为 `options?.cleanup !== undefined`（`src/domain/analysisErrorBase.ts Class：AnalysisError` 构造函数体），组合函数只要填了 `cleanup:` 字段错误就自动「未决」。
+组合构造函数 `analysisErrorWithCleanupFailure(primary, cleanup, operation = "close_binary")`（`src/domain/analysisErrorCleanup.ts`，`函数：analysisErrorWithCleanupFailure 偏移：+5` 处构造一个新的 `ProviderAdapterError`；`偏移：+6` 是 provider id 选择——`cleanup instanceof ProviderAdapterError ? cleanup.providerId : "rea"`）；`cleanupIncomplete:true` 不是手写的——基类构造把该标志定义为 `options?.cleanup !== undefined`（`src/domain/analysisErrorBase.ts Class：AnalysisError` 构造函数体），组合函数只要填了 `cleanup:` 字段错误就自动「未决」。
 
 ```
 ProviderAdapterError { _tag:"ProviderAdapterError", cleanupIncomplete:true }
-├─ cause: AggregateError([primary, cleanup])          ← +11
-├─ cleanupPrimary: primary                            ← 主失败保留为「可剥壳的下层」
-├─ capturedOutput: primary.capturedOutput             ← +18~+20 主失败输出原样带
-├─ partialObservation: primary.partialObservation     ← +21~+23 主失败的事实原样带
-├─ cleanup.resources: 两侧资源的去重并集               ← +24~+32
-└─ diagnostics: { primary_error: <投影不含输出>,      ← +33~+39
-                  cleanup_error: <cleanup 投影> }
+├─ cause: AggregateError([primary, cleanup], "Analysis failed and cleanup remains incomplete.", { cause: primary })   ← +10~+14
+├─ cleanupPrimary: primary                            ← +9  主失败保留为「可剥壳的下层」
+├─ ...composedCallerGuidance({ message: primary, remediation: cleanup })   ← +16（注释「A retry offer belongs to the owner of the composed resources, if any.」）
+├─ capturedOutput: primary.capturedOutput             ← +17~+19 主失败输出原样带（undefined 则整字段不出现）
+├─ partialObservation: primary.partialObservation     ← +20~+22 主失败的事实原样带
+├─ cleanup.reason / cleanup.resources: 两侧资源的去重并集   ← +23~+33（reason 取 `cleanup.cleanup?.reason ?? analysisErrorUserMessage(cleanup, "invocation")`）
+└─ ...childFailureDiagnostics({ primary_error:{ error: primary, omitRecovery: true, capturedOutput:"omit" }, cleanup_error:{ error: cleanup } })   ← +34~+44
 ```
 
-读取侧两条互逆的剥壳函数：`src/domain/analysisErrorBase.ts 函数：resolvedAnalysisError 偏移：+1`（cleanup 已解决时穿到语义主错误）与 `函数：primaryAnalysisError`（无条件走到最底层主错误）。多依赖的延迟解决用**活引用+WeakRef 链**：`函数：bindCleanupDependencies 偏移：+14` 把组合错误以 `new WeakRef(this)` 挂到每个未决依赖上；`函数：resolveCleanup 偏移：+8~+10` 在自身全部依赖清完后置 `cleanupIncomplete=false`，然后 `reference.deref()?.resolveCleanup()` 级联唤醒——组合错误不轮询、不持有强引用，GC 回收即断开。[推导] 这保证「cleanup 状态是活的」：同一个 cleanup 错误后来被确认解决时，其上所有层 envelope 一起变 resolved，投影 code 从 `cleanup_incomplete` 还原为 underlying code。
+读取侧两条互逆的剥壳函数：`src/domain/analysisErrorBase.ts 函数：resolvedAnalysisError 偏移：+1`（`while (!error.cleanupIncomplete && error.cleanupPrimary !== undefined)`——cleanup 已解决时穿到语义主错误）与 `函数：primaryAnalysisError`（无条件走到最底层主错误）。当前模型是**拉取式**而非级联唤醒：`函数：bindCleanupDependencies 偏移：+4~+7` 先做单调门（已结算的错误再绑依赖会被清掉依赖集并原样返回），`偏移：+10~+11` 只把 `dependency.cleanupIncomplete` 的依赖存进 `Set<AnalysisError>`（`偏移：+16`），并把 `resourceProjection` 记下（`偏移：+17~+18`）。判定发生在读取时：`getter cleanupIncomplete 偏移：+1~+11`——先看自身 `#ownCleanupPending()`（`偏移：+0`，无 release claim 时等价于「有没有绑依赖」，有 claim 时任一 claim `cleanupReleased` 即不算未决），再逐个读依赖的 `cleanupIncomplete`；全部清完就把 `#cleanupIncomplete` 置 false 并 `#cleanupDependencies?.clear()`、`#cleanupReleaseClaims.clear()`（注释「Completion is monotonic, so a later binding cannot reopen it」「completion is read from the owners when asked, never pushed here」）。release 侧的登记入口是 `函数：bindCleanupReleaseClaim`（注释「Read completion from a lease owner instead of having it pushed here. Binding the same claim again is a no-op, so retries do not grow it.」）与 `函数：bindCleanupResourceOwner` / `函数：bindCleanupCompletionOwner`。`WeakRef` 已挪到 `src/resources/AnalysisCleanupLease.ts`：`Class：AnalysisCleanupLease` 持 `Set<AnalysisCleanupLeaseGroup>`，`Class：AnalysisCleanupLeaseGroup`（注释「Conjunctive cleanup binding for an error covering multiple exact owners. The error reads `cleanupReleased` when asked; release is never pushed to it」）以 `new WeakRef(error)` 记住聚合错误、构造时 `error.bindCleanupReleaseClaim(this)` 并按 `preserveResourceAttribution` 选资源归属登记，`ownerReleased` 把该 owner 从 `#pending` 摘掉（`cleanupReleased` 即 `#pending.size === 0`），而 lease 侧 `函数：bindCleanupGroup 偏移：+8~+11` 会顺手 `delete` 掉 `!hasLiveError` 的组——GC 回收只切断 lease→error 这一侧。[推导] 「cleanup 状态是活的」由读取保证：同一个 cleanup 错误后来被确认解决时，其上所有层 envelope 在下次读取时一起变 resolved，投影 code 从 `cleanup_incomplete` 还原为 underlying code。
 
-`cleanupIncomplete` 的独立子类形态还有 `src/domain/providerCleanupError.ts Class：ProviderCleanupError`（`override cleanupIncomplete = true`——该类**永远**未决，直到显式 resolve；类注释「Provider resources could not be proven closed after bounded cleanup」）。
+`cleanupIncomplete` 的独立子类形态还有 `src/domain/providerCleanupError.ts Class：ProviderCleanupError`（构造体内 `markCleanupIncomplete(true)` + `setCleanupResources(resources)`——该类**永远**未决，直到其 release claim 被确认；类注释「Provider resources could not be proven closed after bounded cleanup」，并带 `completedObservation` 字段，注释「Producer-attested completed output; ordinary partial observations cannot recover success.」）。
 
 ### 4.4 特化错误族怎么各自「说话」
 
@@ -144,7 +149,7 @@ ProviderAdapterError { _tag:"ProviderAdapterError", cleanupIncomplete:true }
 - **资源**：`Const：ANALYSIS_RESOURCE_KINDS` 5 值（memory/cpu/file-size/transport/capacity）；`Type：ResourceConstraintRecovery` 是互斥联合——要么自定义 `remediationAction`（`fixedAllowance?: never`），要么带 `fixedAllowance`（`remediationAction?: never`），两分支各有 `retryable?`。[推导] 类型层面禁止「固定配额错误再自拟恢复文案」，恢复话术只能来自 §6 的 fixedAllowanceRemediation。
 - **注册表**：`src/domain/unknownRegistryError.ts Class：UnknownRegistryError` reason 6 值（not-found/already-exists/revision-conflict/invalid-transition/integrity/limit）。
 - **选择**：`src/domain/providerSelectionError.ts Type：ProviderSelectionFailureReason` 5 值（unknown_provider/provider_unavailable/target_unsupported/ambiguous/invalid_options），每个候选的拒绝保留 `ProviderSelectionRejection`（providerId/code/reason）进 caller diagnostics——[推导] 这是「哪个 provider 为什么没被选」可复盘的类型保证。
-- **Hopper**：6 个 tag 同族；`src/domain/hopperErrors.ts` 的构造函数注释原文「Argument presence matters: an explicit undefined is the caller's reason.」——显式传 `undefined` 与不传参数是两种不同的失败归因。- **展示**：用户文案与修复动作分别出自 `src/domain/analysisErrorPresentation.ts 函数：analysisErrorUserMessage` 与 `函数：analysisErrorRemediationAction`（返回给 §4.2 投影的 `remediation.action`）；`Const：INTEGRITY_POLICY_OPERATIONS` 限定提及完整性策略话术的 4 个操作（inventory_artifact/inspect_artifact/extract_artifact/analyze_javascript_application）；`Const：KNOWN_ERROR_TAGS` 配合 `函数：assertKnownAnalysisErrorTag` 拒绝未注册 tag 出现在用户面。
+- **Hopper**：6 个 tag 同族（`src/hopper/HopperErrors.ts`，其上的 provider 自有 tag 不进 `ANALYSIS_ERROR_TAGS`）；同文件构造函数注释原文「Argument presence matters: an explicit undefined is the caller's reason.」——显式传 `undefined` 与不传参数是两种不同的失败归因。- **展示**：用户文案与修复动作分别出自 `src/domain/analysisErrorPresentation.ts 函数：analysisErrorUserMessage` 与 `函数：analysisErrorRemediationAction`（返回给 §4.2 投影的 `remediation.action`）；`Const：INTEGRITY_POLICY_OPERATIONS` 限定提及完整性策略话术的 4 个操作（inventory_artifact/inspect_artifact/extract_artifact/analyze_javascript_application）；`Const：KNOWN_ERROR_TAGS`（尾随 `as const satisfies Readonly<Record<AnalysisErrorTag, true>>`）配合 `函数：assertKnownAnalysisError` 拒绝未注册 tag 出现在用户面（投影侧调用点在 `projectError 偏移：+70`）。
 
 ## 5 规范化与身份
 
@@ -166,7 +171,7 @@ ProviderAdapterError { _tag:"ProviderAdapterError", cleanupIncomplete:true }
 
 ### 5.5 规范化 helper 族（全域共用的微机制）
 
-- `src/domain/canonicalOrdering.ts 函数：uniqueSorted` 处理字符串数组的「排序+去重」；`src/domain/evidenceBundle.ts 函数：uniqueSorted`（bundle 内私有版，按 key selector 泛型化）与之并存，[推导] 因为前者只按 code-unit 排字符串。
+- `src/domain/canonicalOrdering.ts 函数：uniqueSorted`（`<Value extends string>`，只按 code-unit 排字符串）与 `函数：uniqueSortedBy`（带 key selector 的泛型版）同文件并存；`src/domain/evidenceBundle.ts` 曾有的私有 `uniqueSorted` 已删除，现直接 import `uniqueSortedBy`（用于 artifacts/providers/environments 三处）。
 - `src/domain/compactStringIdentity.ts 函数：compactStringIdentityKey 偏移：+3~+5`：短字符串原样保留；长度超过摘要键、或已经带 `value-sha256:` 前缀的输入改用 `value-sha256:${digest}`——前缀检查防「输入本身长得像键」的两义性。
 - `src/domain/paddedBase64.ts 函数：paddedBase64ByteLength`：从带填充 Base64 拼写直接算字节数，避免为量尺寸做全量解码。
 - `src/domain/safeJson.ts 函数：safeParseJson`：返回失败原因而非抛错的 JSON 入口，支持 reviver——`parseExactJson` 靠 reviver 的 `context.source` 拿到数字原始拼写（§5.2）。
@@ -174,9 +179,9 @@ ProviderAdapterError { _tag:"ProviderAdapterError", cleanupIncomplete:true }
 
 ## 6 资源与预算
 
-`src/domain/analysisResourceLimits.ts` 的常量组（全部 `Const：` 锚点）：`DEFAULT_ASAR_MAX_HEADER_BYTES = 16 MiB`、`MAXIMUM_ASAR_MAX_HEADER_BYTES = 256 MiB`、`MAX_PROVIDER_STARTUP_TIMEOUT_MS = 2_147_483_647`、`MAXIMUM_REGEX_MATCHING_DEADLINE_MS = 2_147_483_647`、`MINIMUM_REGEX_WORKER_HEAP_REQUEST_MIB = 7`、`CAPTURE_DECODER_SEMI_SPACE_MIB = 8`。文件头注释声明 7 MiB floor 是「measured」、8 MiB 对齐 semi-space；注释里列的 Node 版本矩阵**未在本篇复测**（[未知] 实测有效性：需按注释矩阵跑 Node 22/24 对比，本篇未执行）。`2_147_483_647`（Node timer 32-bit 上限）在 `analysisResourceLimits.ts` 两处、`src/domain/browserDeadline.ts Const：MAX_BROWSER_DEADLINE_MS` 与 `src/domain/reverseEngineering.ts Const：MAX_REVERSE_COMMAND_TIMEOUT_MS`（注释「Node timer ceiling. Larger deadlines would be clamped instead of honored」）共四处重现，[推导] 意图是让「可配置超时」永远不可能触发 Node 的静默钳制。`Const：COMMAND_TIMEOUT_OPERATIONS` 列出 9 个可选 CDP 命令超时的操作。deadline 话术族同在 `browserDeadline.ts`：`Const：browserDeadlineRetry` 的措辞「Applies on the next call. Allow execution, cleanup and delivery headroom…」把重试建议绑上 cleanup 余量；`函数：noRuntimeOverrideSentence 偏移：+4~+9` 组装「This release has no runtime override. X does not raise it.」句式，专用于「兄弟设置抬不高这个配额」的场景；`函数：cdpCleanupGraceExpired` 给出清理宽限期耗尽的固定文案。
+`src/domain/analysisResourceLimits.ts` 的常量组（全部 `Const：` 锚点）：`DEFAULT_ASAR_MAX_HEADER_BYTES = 16 MiB`（声明 :10）、`MAXIMUM_ASAR_MAX_HEADER_BYTES = 256 MiB`（:18）、`MAX_NODE_TIMER_DELAY_MS = 2_147_483_647`（:122）、`MINIMUM_REGEX_WORKER_HEAP_REQUEST_MIB = 7`（:197）、`MAXIMUM_REGEX_WORKER_HEAP_REQUEST_MIB = 16_384`（:205）、`DEFAULT_CAPTURE_DECODER_OLD_GENERATION_MIB = 192`（:211）、`CAPTURE_DECODER_SEMI_SPACE_MIB = 8`（:215）。文件头注释声明 7 MiB floor 是「measured」、8 MiB 对齐 semi-space；`MINIMUM_REGEX_WORKER_HEAP_REQUEST_MIB` 的注释列了 Node 版本矩阵（6 MiB 在 Node 24.21.0/24.22.1 报 `ERR_WORKER_OUT_OF_MEMORY`，7 MiB 在 22.19.0/22.23.4/24.11.0/24.18.0/24.21.0/24.22.1/26.0.0/26.12.1 通过），**未在本篇复测**（[未知] 实测有效性：需按注释矩阵跑 Node 22/24 对比，本篇未执行）。`2_147_483_647` 不再多处复制：`Const：MAX_NODE_TIMER_DELAY_MS` 是唯一定义（注释「Largest delay Node schedules exactly. A `setTimeout` delay above this signed 32-bit bound is clamped to 1 ms…」），browser/deadline 话术与 Hopper/firmware 侧一律 import 它（`src/domain/browserDeadline.ts 函数：browserDeadlineIncrease 偏移：+3~+5`、`src/hopper/HopperRequestQueue.ts`、`src/firmware/FirmwareFailures.ts`）；旧的 `MAX_BROWSER_DEADLINE_MS` / `MAX_REVERSE_COMMAND_TIMEOUT_MS` / `MAX_PROVIDER_STARTUP_TIMEOUT_MS` / `MAXIMUM_REGEX_MATCHING_DEADLINE_MS` 都不存在。超时类真源分散在 config 层：provider 启动超时在 `src/config/providerStartupTimeout.ts`（`Const：DEFAULT_SWIFTC_COMPILE_TIMEOUT_MS = 120_000`、`Const：providerStartupTimeoutSchema`），regex 匹配期限在 `src/config/regexMatchingDeadline.ts`（`Const：REGEX_MATCHING_DEADLINE_SETTING = "REA_REGEX_MATCHING_DEADLINE_MS"`、`Const：DEFAULT_REGEX_MATCHING_DEADLINE`、`函数：regexMatchingDeadlineRecovery`）；一次性命令的输出预算在 `src/domain/reverseEngineering.ts`（`Const：DEFAULT_REVERSE_COMMAND_OUTPUT_BYTES = 16 MiB`、`Const：MAX_REVERSE_COMMAND_OUTPUT_BYTES`、`函数：reverseCommandOutputLimit`）。`Const：COMMAND_TIMEOUT_OPERATIONS`（`browserDeadline.ts` 内非导出）列出 9 个可选 CDP 命令超时的操作（inspect_web_page/analyze_web_bundle/observe_web_session/observe_web_execution/inspect_web_event_listeners/discover_webmcp_tools/capture_web_screenshot/inspect_electron_page/capture_browser_scenario），由 `函数：cdpCommandTimeoutIsSelectable` 消费。deadline 话术族同在 `browserDeadline.ts`：`Const：DEFAULT_CDP_COMMAND_TIMEOUT_MS = 20_000`、`Const：CDP_DISCOVERY_RESPONSE_TIMEOUT_MS = 10_000`、`Const：CDP_CLEANUP_GRACE_MS = 5_000`；`Const：browserDeadlineRetry` 的措辞「Applies on the next call. Allow execution, cleanup and delivery headroom…」把重试建议绑上 cleanup 余量；`函数：noRuntimeOverrideSentence 偏移：+4~+8` 组装「This release has no runtime override. X does not raise it.」句式，专用于「兄弟设置抬不高这个配额」的场景；`函数：cdpCleanupGraceExpired` 给出清理宽限期耗尽的固定文案。
 
-`src/domain/artifactExpansionBudget.ts` 的展开预算：`Const：ARTIFACT_EXPANSION_RATIO = 500`、`Const：MINIMUM_ARTIFACT_EXPANDED_BYTES = 256 MiB`（注释明言沿用 ZIP 政策「256 MiB floor、500× 编码体积」），`函数：artifactExpansionBudgetBytes` 据此计算本档案的最大明文字节；文件头注释还写明「每个可读逻辑 occurrence 都计费、含重复物理范围」与「不给单个成员固定配额」，safe-integer 上限保住 JSON number 记账的精确性。`src/domain/fixedAllowanceRemediation.ts Type：FixedAllowanceKind` 8 值（parser/count/bytes/report/input/capture/live/work），配套 `Const：unchangedRequest` = `"Repeating the unchanged request fails the same way."`——固定配额的恢复建议是**改请求，不是重试**，与 `RETRYABLE_CODES`（§4.2）互斥，重试语义由错误的 `retryable` 字段单独承载；同文件 `函数：fixedAllowanceOptions` / `函数：fixedProducerInputAllowance` 把该文案组装进错误 options。
+`src/domain/artifactExpansionBudget.ts` 的展开预算：`Const：ARTIFACT_EXPANSION_RATIO = 500`、`Const：MINIMUM_ARTIFACT_EXPANDED_BYTES = 256 MiB`（注释明言沿用 ZIP 政策「256 MiB floor、500× 编码体积」），`函数：artifactExpansionBudgetBytes` 据此计算本档案的最大明文字节；文件头注释还写明「每个可读逻辑 occurrence 都计费、含重复物理范围」与「不给单个成员固定配额」，safe-integer 上限保住 JSON number 记账的精确性。`src/domain/fixedAllowanceRemediation.ts Type：FixedAllowanceKind` 8 值（parser/count/bytes/report/input/capture/live/work），配套 `Const：unchangedRequest` = `"Repeating the unchanged request fails the same way."`——固定配额的恢复建议是**改请求，不是重试**，与 §4.2 的重试分类互斥（固定配额类错误的 retry 由 `函数：classifyAnalysisError` 给出 `change_first`，重试语义仍由投影的 `retryable`/`retry_class` 单独承载）；同文件 `函数：fixedAllowanceOptions` / `函数：fixedProducerInputAllowance` 把该文案组装进错误 options。
 
 最尖锐的不变量在测试里：`src/domain/unboundedWorkflowCollections.test.ts` **没有同名生产模块**（`find src/domain -name 'unboundedWorkflowCollections.ts'` 为空），它锁的是「工作流集合无人为上限」：单条 bundle 接受 101 个 supporting/contradicting evidence、101 条 relationships、21 个 probes、501 条 >500 字符的 mappings、101+101 comparisons、501 correlations、20101 个 evidence_links。[推导] 这些 >100/>500 的规模若命中任何生产 slice 上限，测试会当场失败——上限必须留在 provider/应用层，不许渗进域。两个仅以测试存在的不变量文件（此篇与 07 篇 `absoluteAnalysisInputPaths.test.ts`）说明同一事实：**域层部分契约只有测试这一个载体**。[未知] 生产侧谁消费「无上限」保证（哪些 workflow 真的会超 100），当前源码无法确定；查证方向是 `src/application/` 对 `evidenceBundle` 规模的引用。
 
@@ -184,17 +189,17 @@ ProviderAdapterError { _tag:"ProviderAdapterError", cleanupIncomplete:true }
 
 - **静默漂移防线**：手工规范化漂移曾经发生过——`src/domain/digests.ts` 头注释记录这些摘要/ID 形状「曾被手抄为约 30 个模块里的正则副本（32 个本地 `digestSchema` 定义加约三十个前缀哈希字面量），没有任何机制让它们同步」，现收敛为单一所有者。失败模式：新增摘要字段忘了进 `evidenceSemanticContent` → ID 不随该字段变，[推导] 同 ID 不同事实；防线是 `authenticateBundle`/`equalJsonText` 在 bundle 层拒非规范形态。
 - **借用越界**：`canBorrowParsedJsonSnapshot` 只允许「parse 前后同形状」的快照借用；若上游把可变树冒充快照，`createImmutableEvidenceSteps` 的 `TypeError`（`偏移：+5`）立即终止。
-- **cleanup 级联断裂**：`WeakRef` 链意味着组合错误若先被 GC，其依赖解决时不再唤醒它——这正是「活引用」语义：没人看这条错误时不需要正确性。反过来，只要还有人持有，状态必然最终一致（`函数：resolveCleanup 偏移：+9~+10`）。
+- **cleanup 判定只发生在读取**：release 不回推（`AnalysisCleanupLeaseGroup` 只维护 `#pending`），错误被问 `cleanupIncomplete` 时才逐个读依赖与 claim——没人读这条错误时它保持「未决」投影（code `cleanup_incomplete`），但只要还有人持有并读取，状态必然最终一致（`src/resources/AnalysisCleanupLease.ts Class：AnalysisCleanupLeaseGroup` + `src/domain/analysisErrorBase.ts getter cleanupIncomplete 偏移：+1~+11`）。
 - **`-0` 与溢出拼写**：凡进摘要的 number 都被 `isExactJsonNumber` 双检拦下；绕过它（直接构造 JS number 不经 parse）的 `-0` 会被拒绝而不是被舍入。
 - **特化 tag 漏配 instanceof**：新增 7 特化 tag 之一而忘了在 `underlyingErrorCode` 加分支 → `staticErrorCode` 的 `TypeError` 在第一次投影时即爆，属响亮失败。
-- **旧 ID 诱饵**：`usesPre66NullCoverageIdentity` 只诊断不改写；试图「顺手升级」旧 bundle 的 code 会撞上 `authenticateBundle` 的规范文本校验。
+- **旧格式拒绝**：format revision 2 引入后（`Const：EVIDENCE_FORMAT_REVISION`），6.6 时代的旧 ID 识别代码（`usesPre66NullCoverageIdentity`）已随 `1f24b3fa57`（feat(evidence)!: name the Evidence subject by its target identity (format revision 2)）删除——旧 bundle/记录/快照不再「诊断后放行」，而是被 `Const：evidenceFormatSchema` 直接拒绝并给 recreate 指引；试图「顺手升级」旧 bundle 的 code 会撞上 `authenticateBundle` 的规范文本校验。
 - **台账漂移**：`ledger_id`、`summary`、`records` 三处互锁（`src/domain/evidenceCompletionLedger.ts 函数：ledgerIssues 偏移：+4~+25`），对不上时 schema 直接拒绝而非修正。
 - **零预算 JSON shape**：`inferJsonShape` 只拒非 safe-integer 与负数，`maximumBytes = 0` 合法并立刻命中 `capacity()` 早退（`src/domain/jsonShape.ts 函数：inferJsonShape 偏移：+42`），[推导] 调用方靠 `kind: "capacity" | "invalid-json"` 区分「预算太小」与「数据不合法」，不会把预算问题误报成格式问题。
 - **代理对踩 regex**：`src/domain/reverseEngineering.ts` 的 objdump symbol 字段先用 `regex(/^[^\x00]*$/u)`，再单独 `refine`「不含 surrogate」，注释原文「Keep UTF-16 checks out of patterns consumed by scalar Unicode engines」[推导]——`u` 标志 regex 在标量引擎上会直接抛，这类检查只能放 refine，不能并进主 pattern。
 
 ## 问题清单
 
-- **P1** `ANALYSIS_ERROR_TAGS` 27 项中 Hopper 族占 6 项，投影后全部收敛到 4 个 code；tag 细分的价值在 presentation 层（`src/domain/analysisErrorPresentation.ts Const：KNOWN_ERROR_TAGS` 及其后的 `assertKnownAnalysisErrorTag` 断言）——若未来 tag 继续膨胀，satisfies 表与 instanceof 链的双轨维护成本会先显形。待拍板：tag→code 表是否生成化。
+- **P1** `ANALYSIS_ERROR_TAGS` 21 项（Hopper 族 6 个 tag 不在表内，属 provider 自有 tag），投影后全部收敛到 10 个 category / 23 个 code；tag 细分的价值在 presentation 层（`src/domain/analysisErrorPresentation.ts Const：KNOWN_ERROR_TAGS` 及其后的 `函数：assertKnownAnalysisError` 断言）——若未来 tag 继续膨胀，satisfies 表与 switch 的双轨维护成本会先显形。待拍板：tag→code 表是否生成化。
 - **P2** `confidenceRank`（`src/domain/evidenceBundle.ts 函数：evidenceQualifies 偏移：+9`）的 rank 相邻即允许覆盖；`inferred` 决议 `inferred` 未知是否过松，域内无更多约束。`[未知]` 是否有业务规则要求「同 rank 不可互相验证」，需问作者或查 `docs/` 规范文档。
 - **P2** `AnalysisPartialObservation` 的 37 员没有集中 kind 注册表，新增成员的评审面散在各 provider。
 - **P3** `evidenceRecordSummary` 的 `omitted_*` 下界在 UI 如何呈现「下界」语义，属 contracts/CLI 篇（第三层）主题。
@@ -209,90 +214,90 @@ ProviderAdapterError { _tag:"ProviderAdapterError", cleanupIncomplete:true }
 ## 源码索引
 
 ```
-src/domain/evidence.ts:computeEvidenceId:304
-src/domain/evidence.ts:evidenceSemanticContent:283
-src/domain/evidence.ts:evidenceSubjectIdentity:273
-src/domain/evidence.ts:usesPre66NullCoverageIdentity:308
-src/domain/evidence.ts:createEvidence:417
-src/domain/evidence.ts:createImmutableEvidenceSteps:444
-src/domain/evidence.ts:authenticatedEvidenceSchema:190
-src/domain/evidence.ts:normalizeEvidenceObservation:470
-src/domain/evidence.ts:rebindEvidenceToTargetPath:340
-src/domain/evidence.ts:immutableEvidenceSnapshots:210
-src/domain/evidenceBundle.ts:evidenceBundleSchema:46
-src/domain/evidenceBundle.ts:authenticateBundle:345
-src/domain/evidenceBundle.ts:evidenceBundleForTarget:164
-src/domain/evidenceBundle.ts:validateResidualUnknownAddition:472
-src/domain/evidenceBundle.ts:evidenceQualifies:543
-src/domain/evidenceBundle.ts:serializeEvidenceBundle:630
-src/domain/evidenceReference.ts:retainedEvidenceReferenceSchema:5
+src/domain/evidence.ts:computeEvidenceId:563
+src/domain/evidence.ts:evidenceSemanticContent:542
+src/domain/evidence.ts:subjectIdentitySchema:79
+src/domain/relationshipCoverage.ts:evidenceRelationshipCoverageSchema:61
+src/domain/evidence.ts:createEvidence:798
+src/domain/evidence.ts:createImmutableEvidenceSteps:826
+src/domain/evidence.ts:authenticatedEvidenceSchema:303
+src/domain/evidence.ts:normalizeEvidenceObservation:917
+src/domain/evidence.ts:rebindEvidenceToTargetPath:693
+src/domain/evidence.ts:immutableEvidenceSnapshots:326
+src/domain/evidenceBundle.ts:evidenceBundleSchema:63
+src/domain/evidenceBundle.ts:authenticateBundle:431
+src/domain/evidenceBundle.ts:evidenceBundleForTarget:201
+src/domain/evidenceBundle.ts:validateResidualUnknownAddition:568
+src/domain/evidenceBundle.ts:evidenceQualifies:645
+src/domain/evidenceBundle.ts:serializeEvidenceBundle:739
+src/domain/evidenceReference.ts:retainedEvidenceReferenceSchema:11
 src/domain/evidenceRecordSummary.ts:value_flow(内联联合):38
 src/domain/evidenceCompletionLedger.ts:createEvidenceCompletionLedger:126
 src/domain/evidenceCompletionLedger.ts:ledgerIssues:84
 src/domain/evidenceCompletionLedger.ts:computeLedgerId:80
-src/domain/relationshipCoverage.ts:relationshipCoverageSchema:29
+src/domain/relationshipCoverage.ts:relationshipCoverageSchema:43
 src/domain/result.ts:Result:2
-src/domain/reverseEngineering.ts:MAX_REVERSE_COMMAND_TIMEOUT_MS:8
-src/domain/reverseEngineering.ts:reverseCommandTimeoutSchema:11
-src/domain/analysisObservation.ts:createAnalysisExecutionEvidence:33
-src/domain/residualUnknown.ts:refineRevision:128
+src/domain/reverseEngineering.ts:MAX_REVERSE_COMMAND_OUTPUT_BYTES:17
+src/domain/reverseEngineering.ts:reverseCommandTimeoutSchema:47
+src/domain/analysisObservation.ts:createAnalysisExecutionEvidence:80
+src/domain/residualUnknown.ts:refineRevision:129
 src/domain/unknownRegistryError.ts:reason(联合):11
-src/domain/analysisErrorBase.ts:ANALYSIS_ERROR_TAGS:5
-src/domain/analysisErrorBase.ts:AnalysisError:73
-src/domain/analysisErrorBase.ts:AnalysisPartialObservation:298
-src/domain/analysisErrorBase.ts:bindCleanupDependencies:191
-src/domain/analysisErrorBase.ts:resolveCleanup:213
-src/domain/analysisErrorBase.ts:retainPartialObservation:229
-src/domain/analysisErrorBase.ts:resolvedAnalysisError:236
-src/domain/analysisErrorBase.ts:primaryAnalysisError:243
-src/domain/analysisErrorCore.ts:ANALYSIS_RESOURCE_KINDS:25
-src/domain/analysisErrorCore.ts:ResourceConstraintRecovery:90
-src/domain/analysisErrorCore.ts:AnalysisInputIssue:129
-src/domain/analysisErrorProjection.ts:projectError:62
-src/domain/analysisErrorProjection.ts:underlyingErrorCode:173
-src/domain/analysisErrorProjection.ts:STATIC_ERROR_CODES:272
-src/domain/analysisErrorProjection.ts:staticErrorCode:300
-src/domain/analysisErrorProjection.ts:RETRYABLE_CODES:635
-src/domain/analysisErrorProjection.ts:AnalysisErrorProjection:643
-src/domain/analysisErrorCleanup.ts:analysisErrorWithCleanupFailure:9
-src/domain/providerCleanupError.ts:ProviderCleanupError:6
-src/domain/canonicalDigest.ts:digestCanonicalValue:9
-src/domain/canonicalJsonDigestSteps.ts:canonicalJsonDigestSteps:23
-src/domain/exactJsonNumber.ts:isExactJsonNumber:10
-src/domain/jsonShape.ts:inferJsonShape:75
-src/domain/jsonValue.ts:MAX_JSON_DEPTH:6
-src/domain/jsonSerialization.ts:equalJsonText:46
-src/domain/immutableJson.ts:canBorrowParsedJsonSnapshot:44
-src/domain/immutableJson.ts:freezeOwnedJsonTreeSnapshot:148
-src/domain/evidenceValidation.ts:safeParseEvidence:9
-src/domain/evidenceValidation.ts:readEvidence:20
-src/domain/evidenceValidation.ts:readEvidencePayload:48
-src/domain/evidenceErrors.ts:EvidenceReferenceError:31
-src/domain/evidenceErrors.ts:EvidenceFileError:47
-src/domain/evidenceBundle.ts:validateUnknownGraph:384
-src/domain/evidenceBundle.ts:uniqueSorted:637
-src/domain/residualUnknown.ts:stableUnknownId:22
-src/domain/residualUnknown.ts:recordUnknownInputSchema:243
-src/domain/residualUnknown.ts:updateUnknownInputSchema:265
-src/domain/analysisErrorPresentation.ts:INTEGRITY_POLICY_OPERATIONS:473
-src/domain/analysisErrorPresentation.ts:analysisErrorUserMessage:290
-src/domain/analysisErrorPresentation.ts:KNOWN_ERROR_TAGS:543
-src/domain/analysisErrorPresentation.ts:assertKnownAnalysisErrorTag:573
-src/domain/inputIssueProjection.ts:analysisInputErrorFromIssues:8
+src/domain/analysisErrorBase.ts:ANALYSIS_ERROR_TAGS:31
+src/domain/analysisErrorBase.ts:AnalysisError:279
+src/domain/analysisErrorBase.ts:AnalysisPartialObservation:739
+`src/domain/analysisErrorBase.ts:bindCleanupDependencies:576`
+src/resources/AnalysisCleanupLease.ts:AnalysisCleanupLeaseGroup:101
+`src/domain/analysisErrorBase.ts:retainPartialObservation:600`
+src/domain/analysisErrorBase.ts:resolvedAnalysisError:643
+src/domain/analysisErrorBase.ts:primaryAnalysisError:650
+src/domain/analysisErrorCore.ts:ANALYSIS_RESOURCE_KINDS:101
+src/domain/analysisErrorCore.ts:ResourceConstraintRecovery:380
+src/domain/analysisErrorCore.ts:AnalysisInputIssue:462
+src/domain/analysisErrorProjection.ts:projectError:347
+src/domain/analysisErrorProjection.ts:underlyingErrorCode:604
+src/domain/analysisErrorClassification.ts:STATIC_ERROR_CLASSIFICATIONS:84
+src/domain/analysisErrorClassification.ts:staticClassification:443
+src/domain/analysisErrorProjection.ts:analysisErrorRetry:579
+src/domain/analysisErrorProjection.ts:AnalysisErrorProjection:970
+src/domain/analysisErrorCleanup.ts:analysisErrorWithCleanupFailure:19
+src/domain/providerCleanupError.ts:ProviderCleanupError:9
+src/domain/canonicalDigest.ts:digestCanonicalValue:5
+src/domain/canonicalJsonDigestSteps.ts:canonicalJsonDigestSteps:29
+src/domain/exactJsonNumber.ts:isExactJsonNumber:20
+src/domain/jsonShape.ts:inferJsonShape:77
+src/domain/jsonValue.ts:MAX_JSON_DEPTH:7
+src/domain/jsonSerialization.ts:equalJsonText:82
+src/domain/immutableJson.ts:canBorrowParsedJsonSnapshot:77
+src/domain/immutableJson.ts:freezeOwnedJsonTreeSnapshot:202
+src/domain/evidenceValidation.ts:safeParseEvidence:19
+src/domain/evidenceValidation.ts:readEvidence:68
+src/domain/evidenceValidation.ts:readEvidencePayload:102
+src/domain/evidenceErrors.ts:EvidenceReferenceError:75
+src/domain/evidenceErrors.ts:EvidenceFileError:105
+src/domain/evidenceBundle.ts:validateUnknownGraph:485
+src/domain/canonicalOrdering.ts:uniqueSortedBy:45
+src/domain/residualUnknown.ts:stableUnknownId:23
+src/domain/residualUnknown.ts:recordUnknownInputSchema:228
+src/domain/residualUnknown.ts:updateUnknownInputSchema:262
+src/domain/analysisErrorPresentation.ts:INTEGRITY_POLICY_OPERATIONS:647
+src/domain/analysisErrorPresentation.ts:analysisErrorUserMessage:429
+src/domain/analysisErrorPresentation.ts:KNOWN_ERROR_TAGS:814
+src/domain/analysisErrorPresentation.ts:assertKnownAnalysisError:842
+src/domain/inputIssueProjection.ts:analysisInputErrorFromIssues:18
 src/domain/providerSelectionError.ts:ProviderSelectionFailureReason:9
-src/domain/unknownRegistryError.ts:UnknownRegistryError:4
-src/domain/compactStringIdentity.ts:compactStringIdentityKey:4
-src/domain/canonicalOrdering.ts:uniqueSorted:4
-src/domain/safeJson.ts:safeParseJson:7
+src/domain/unknownRegistryError.ts:UnknownRegistryError:13
+src/domain/compactStringIdentity.ts:compactStringIdentityKey:8
+src/domain/canonicalOrdering.ts:uniqueSorted:15
+src/domain/safeJson.ts:safeParseJson:23
 src/domain/paddedBase64.ts:paddedBase64ByteLength:4
 src/domain/jsonValue.ts:(accessor 守卫):125
 src/domain/artifactExpansionBudget.ts:artifactExpansionBudgetBytes:16
-src/domain/fixedAllowanceRemediation.ts:fixedAllowanceOptions:50
-src/domain/browserDeadline.ts:MAX_BROWSER_DEADLINE_MS:6
-src/domain/analysisResourceLimits.ts:MAX_PROVIDER_STARTUP_TIMEOUT_MS:38
-src/domain/analysisResourceLimits.ts:CAPTURE_DECODER_SEMI_SPACE_MIB:90
-src/domain/browserDeadline.ts:COMMAND_TIMEOUT_OPERATIONS:70
-src/domain/fixedAllowanceRemediation.ts:FixedAllowanceKind:5
+src/domain/fixedAllowanceRemediation.ts:fixedAllowanceOptions:66
+src/domain/browserDeadline.ts:DEFAULT_CDP_COMMAND_TIMEOUT_MS:14
+src/config/providerStartupTimeout.ts:providerStartupTimeoutSchema:19
+src/domain/analysisResourceLimits.ts:CAPTURE_DECODER_SEMI_SPACE_MIB:215
+src/domain/browserDeadline.ts:COMMAND_TIMEOUT_OPERATIONS:95
+src/domain/fixedAllowanceRemediation.ts:FixedAllowanceKind:15
 src/domain/unboundedWorkflowCollections.test.ts:(顶层用例):27
 src/domain/digests.ts:(Module 头注释):1
 ```

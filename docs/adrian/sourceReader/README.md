@@ -1,9 +1,9 @@
 # REA 源码阅读库（sourceReader）
 
-REA（`rea-agents`）是一个**仅本地运行**的逆向工程工具，同一套工作流同时暴露给 CLI 与 MCP 两个适配器。本目录是为读懂它的 `src/`（2111 个非测试 TypeScript 文件 / 501,535 行）、`bridge/`（Python + Java）、`scripts/`、`tests/` 而写的分层源码走读库。
+REA（`rea-agents`）是一个**仅本地运行**的逆向工程工具，同一套工作流同时暴露给 CLI 与 MCP 两个适配器。本目录是为读懂它的 `src/`（3,679 个非测试 TypeScript 文件 / 936,317 行）、`bridge/`（46 个 Python + Java 文件）、`scripts/`（997 文件）、`tests/`（3,393 文件）而写的分层源码走读库。
 
 - 规范与锚点约定见 [00-docs-style-guide.md](00-docs-style-guide.md) —— **先读它**。
-- 版本基线：`1173c0a9d` / `rea-agents@6.8.0` / 2026-10-27。
+- 版本基线：`ba5e4b5ce` / `rea-agents@7.0.0` / 2026-12-10（旧基线 `1173c0a9d` / `rea-agents@6.8.0` 已于 2026-12-11 全库同步取代）。
 
 ## 学习路径
 
@@ -13,7 +13,7 @@ flowchart LR
     L2 --> L3["第三层 逐步拆解<br/>04 请求到 Evidence<br/>05 会话与 Provider 选择"]
     L3 --> L4A["第四层 内核<br/>06 Evidence 与错误代数<br/>07 制品身份与格式<br/>08 契约<br/>11 装配根<br/>12 工作流<br/>13 进程监督"]
     L4A --> L4B["第四层 适配器<br/>09 MCP Server<br/>10 CLI"]
-    L4A --> L4C["第四层 Provider<br/>15~21"]
+    L4A --> L4C["第四层 Provider<br/>15~21、26"]
     L4A --> L4D["第四层 支撑<br/>14 文件系统/Windows<br/>22 配置<br/>23 调查与重建<br/>24 测试<br/>25 构建发布"]
 ```
 
@@ -47,6 +47,7 @@ flowchart LR
 | 23 | [调查记录与重建台账](23-调查记录与重建台账.md) | L4 | InvestigationRecord 组合、reconstruction coverage / obligation ledger | 已完成 |
 | 24 | [测试体系](24-测试体系.md) | L4 | `tests/`（acceptance/boundary/conformance/composition/process-global）、vitest 多配置、stryker | 已完成 |
 | 25 | [构建与发布](25-构建与发布.md) | L4 | `scripts/`（170 个）任务图、生成物归属、turbo pipeline、release-please、skill 打包 | 已完成 |
+| 26 | [APK 签名工具](26-APK签名工具.md) | L4 | `src/apkSignature/` provider 家族、v1/v2/v3 签名解析、Evidence 形状与上游契约 | 已完成 |
 
 ## 进度
 
@@ -54,6 +55,8 @@ flowchart LR
 - 2026-10-27：完成 03~25 全部模块篇，共 26 篇；全库锚点校验 `docs: 27  issues: 0`，链接校验 `files: 27  broken links: 0`。
 - 2026-10-27：逐篇回源码抽检并修补：02 篇入度改为路径解析口径（前缀 grep 会把 `src/domain/native/` 误计成 `src/native/`），同步修正 01/02/03/04/05/14/17 的入度与目录计数；01/02/20 补齐必备章节；08/09/21/25 修正契约数、server 测试数、HostSupported 数量与裸行号引用。
 - 覆盖范围：`src/` 的 TypeScript 主链路与全部 provider 族、`bridge/`（Python/Java/Swift）、`scripts/`、`tests/`；非 TS 源在 15/16/17/19/20 与 24/25 篇中各有专节。
+- 2026-12-11：全库从 6.8.0 基线（`1173c0a9d`）同步到 7.0.0（`ba5e4b5ce`）；逐篇按「先生产后开发」双层更新，失效锚点清零。
+- 2026-12-12：新增 [26 APK 签名工具](26-APK签名工具.md) 专题篇；全库（28 篇）锚点校验 `docs: 28  issues: 0`，链接校验 `files: 28  broken links: 0  pending prefixes: 0  naming conflicts: 0`。
 
 ## 校验与维护约定
 

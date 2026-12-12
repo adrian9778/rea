@@ -92,7 +92,7 @@ Provider 族文档（15~21）额外要求：**能力表作为唯一路由真相�
 ## 7. 写作流程（每篇必做）
 
 1. 读 [README.md](README.md) 确认本篇边界与相邻篇分工，避免重复。
-2. 读 `docs/architecture.mermaid` 与 `AGENTS.md`，确认本篇涉及的层归属。
+2. 读 `AGENTS.md` 的「Architecture and Cleanup」一节，确认本篇涉及的层归属（仓库已无架构图；分层实测见 [02 篇 §3](02-模块地图与依赖方向.md)）。
 3. 读源码本体（不读 `docs/` 既有文档作为事实来源——它们可能漂移，仅作交叉印证；若引用必须标 `[推导]` 并回源码验证）。
 4. 写正文 → 自查锚点可解析 → 自查事实分级 → 补图 → 补问题清单。
 5. 回填 README 导航表的状态列与「最近更新」。
@@ -125,9 +125,10 @@ node docs/adrian/sourceReader/tools/anchor-check.mjs docs/adrian/sourceReader
 
 | 项 | 值 |
 |---|---|
-| 提交 | `1173c0a9dc1b352a60943a491462294db8f353ae`（2026-10-26） |
-| 包名/版本 | `rea-agents` `6.8.0` |
-| Node | `.nvmrc` 固定，`engines: ^22.23.4 \|\| ^24.22.1 \|\| >=26.12.1` |
-| 非测试 TS 体量 | 2111 文件 / 501,535 行（`src/`，排除 `*.test.ts`） |
+| 提交 | `ba5e4b5ce040adcafa42dce0c127cc1ae8dd08be`（2026-12-10） |
+| 包名/版本 | `rea-agents` `7.0.0`（`.release-please-manifest.json` 的 `"."` = `7.0.0`，与 `package.json#version` 同步） |
+| Node | `.nvmrc` 固定 `24.22.1`，`engines: ^22.23.4 \|\| ^24.22.1 \|\| >=26.12.1` |
+| 非测试 TS 体量 | 3,679 文件 / 936,317 行（`src/`，排除 `*.test.ts`，`find src -name '*.ts' ! -name '*.test.ts'` 实测） |
+| 基线变更记录 | 旧基线 `1173c0a9dc1b352a60943a491462294db8f353ae`（`rea-agents` `6.8.0`，2026-10-26/27 写成）已于 2026-12-11 全库同步到本基线；篇内出现 `6.8.0` 只允许是「旧形态对照」，须就地说明该机制在 7.0.0 已变更 |
 
 后续文档若与本基线不符，以当前源码为准并更新本篇。

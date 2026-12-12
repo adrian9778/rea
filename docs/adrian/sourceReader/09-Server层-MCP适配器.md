@@ -1,19 +1,21 @@
 # 09 · Server 层 —— MCP 适配器
 
+> 版本基线同 [00 §9](00-docs-style-guide.md#9-版本基线)（提交 `ba5e4b5ce040adcafa42dce0c127cc1ae8dd08be`，`rea-agents@7.0.0`）；本篇锚点已于 2026-12-12 按当前工作区源码复核（anchor-check issues: 0）。
+>
 > 本篇讲 REA 进程侧的 MCP 适配器：入口 `src/main.ts`、启动编排 `src/main/`、工具装配与 transport `src/server/`（含 `http/`）。它属于 composition→MCP 适配层的进程边界：把领域/应用层装配成 SDK `McpServer` 实例，并通过 stdio 或 streamable HTTP 对外服务。边界澄清：分发器路由（`scripts/rea.mjs`）见 01 篇；子进程监督与所有权见 13 篇；本篇只讲「MCP 进程自己」。
 
 ## 0 速览
 
-1. 入口 `src/main.ts 函数：run 偏移：+3` 先 `snapshotEnvironment(dependencies.env)` 冻结环境快照，再 `parseConfig`；deferred/eager 分流在 `src/main.ts 函数：run 偏移：+12~+22`。
-2. deferred 快路径要求五条件同时成立（含 `RECORDED_MCP_CATALOG_SHA256 !== undefined`，见 `src/recordedMcpCatalog.ts Const：RECORDED_MCP_CATALOG_SHA256`）；**源码态该常量恒为 `undefined`**，注释写明「Replaced after compilation by the recorder」——deferred 只在编译产物中可达 `[推导]`。
-3. HTTP 分支强制 `server instanceof RequestTrackingMcpServer`（`src/main.ts 函数：httpRuntimeDependencies 偏移：+21~+23`），并传 `closeInstance: false`；代码注释给出所有权理由：transport 的 factory owner 关闭每个实例，监听器不得抢先（`httpRuntimeDependencies+16`）。
-4. 启动异常被**故意**收敛为 `SERVER_START_FAILED` 一条消息：`src/main.ts 函数：runEntrypoint 偏移：+10~+15` 的 catch 里 `void cause;`，注释明示意图是不向调用方泄露内部原因。
+1. 入口 `src/main.ts 函数：run 偏移：+3` 先 `snapshotEnvironment(dependencies.env, HOST_PLATFORM.platform)` 冻结环境快照（:104），再 `parseConfig`（:108）；deferred/eager 分流在 `src/main.ts 函数：run 偏移：+14~+29`（`recordedOutputCatalog` 定义 `run+14`、合取条件 `run+20~+27`、`runDeferred` 返回 `run+29`）。
+2. deferred 快路径要求**七条件**同时成立（`RECORDED_MCP_CATALOG_SHA256 !== undefined`、非 HTTP、无 Hopper 目标、`recordedOutputCatalog`（源码态恒 `true`）、`!scopedProgressiveCatalog`（`mcpToolFamilies` 已设且 profile 为 `hot-cold` 时禁用 deferred，`src/main.ts 函数：run 偏移：+17~+19`）、`createServer`/`loadOptionalProviders` 未注入；`RECORDED_MCP_CATALOG_SHA256` 见 `src/recordedMcpCatalog.ts`）；**源码态该常量恒为 `undefined`**，注释写明「Replaced after compilation by the recorder; source runs use eager composition.」——deferred 只在编译产物中可达 `[推导]`。
+3. HTTP 分支强制 `server instanceof RequestTrackingMcpServer`（`src/main.ts 函数：httpRuntimeDependencies 偏移：+22~+23`，`httpRuntimeDependencies` 声明在 :54），并传 `closeInstance: false`（+26）；代码注释给出所有权理由：transport 的 factory owner 关闭每个实例，监听器不得抢先（`httpRuntimeDependencies+17`）。
+4. 启动异常被**故意**收敛为 `SERVER_START_FAILED` 一条消息：`src/main.ts 函数：runEntrypoint 偏移：+16~+21`（`runEntrypoint` 声明在 :155）的 catch 里 `void cause;`（+20），注释明示意图是不向调用方泄露内部原因。
 5. 结果编码在 `src/server/toolResultEncoding.ts 函数：encodeToolResult 偏移：+4~+32` 中按「wire 表示会重复 JSON」的预算模型度量，超出即拒（`constraint: "string-length" | "receive-buffer"`）；进度通知经 `src/server/mcpProgress.ts 函数：mcpProgressReporter 偏移：+3~+18` 走 `notifications/progress`，取消经 `notifications/cancelled` 清理簿记（§5.2）。
 6. 关停语义：启动期信号先被 `src/main/processShutdown.ts 函数：latchSignalShutdown 偏移：+5~+8` 闩住，lifecycle owner 就绪后由 `registerShutdown` 补发；HTTP 侧退出码经 `src/main/processShutdown.ts 函数：createExitStatus 偏移：+5~+9` 保证「信号状态压过入口的 0」。
 
 ## 1 入口与启动：`src/main.ts`
 
-`src/main.ts`（207 行）是 `dist/mcp/main.js` 的源码对应物，五个核心符号：
+`src/main.ts`（246 行）是 `dist/mcp/main.js` 的源码对应物，五个核心符号：
 
 ### 1.1 `runtimeDependencies` / `httpRuntimeDependencies`
 
@@ -37,21 +39,23 @@
 
 ### 1.2 `run`：先快照，再分流
 
-`src/main.ts 函数：run 偏移：+0~+26`。第一步 `snapshotEnvironment(dependencies.env)`（`run+3`，依赖：`src/process/snapshotEnvironment.ts 函数：snapshotEnvironment 偏移：+0~+15`）。**为什么先快照** `[推导]`：`snapshotEnvironment` 按平台身份合并并 `Object.freeze`（win32 大写折叠，按调用序保证显式 override 优先），此后所有下游（config、createServer、provider 环境）消费同一份冻结视图，避免长驻进程在生命周期中读到漂移的活 `process.env`；`src/server/createServer.ts 函数：createServer 偏移：+6` 同样以 `snapshotEnvironment(options.environment ?? process.env)` 开头，口径一致。
+`src/main.ts 函数：run 偏移：+0~+31`（246 行文件，`run` 声明在 :101）。第一步 `snapshotEnvironment(dependencies.env, HOST_PLATFORM.platform)`（`run+3`，依赖：`src/process/snapshotEnvironment.ts 函数：snapshotEnvironment`，44 行）。**为什么先快照** `[推导]`：`snapshotEnvironment` 按平台身份合并并 `Object.freeze`（win32 大写折叠，按调用序保证显式 override 优先），此后所有下游（config、createServer、provider 环境）消费同一份冻结视图，避免长驻进程在生命周期中读到漂移的活 `process.env`；`src/server/createServer.ts 函数：createServer` 同样以 `snapshotEnvironment(options.environment ?? process.env)` 开头，口径一致。
 
-随后 `parseConfig`，失败即打印投影错误并返回 1（`run+4~+7`）。分流条件 `run+12~+18`：
+随后 `parseConfig`，失败即打印投影错误并返回 1（`run+7~+11`）。分流条件 `run+20~+27`（7.0.0 起从五条件改七条件，新增 `recordedOutputCatalog` 与 `scopedProgressiveCatalog` 两个门）：
 
 | # | 条件 | 锚点 |
 |---|---|---|
-| 1 | `RECORDED_MCP_CATALOG_SHA256 !== undefined` | `src/main.ts 函数：run 偏移：+13` |
-| 2 | `dependencies.transport !== "http"` | `run+14` |
-| 3 | `config.value.hopperTargetPath === undefined` | `run+15` |
-| 4 | `fullOutputCatalog`（`REA_MCP_OUTPUT_SCHEMA_PROFILE` 未设或 `full`，`run+9~+11`） | `run+16` |
-| 5 | `dependencies.createServer === undefined` 且 `loadOptionalProviders === undefined` | `run+17~+18` |
+| 1 | `RECORDED_MCP_CATALOG_SHA256 !== undefined` | `src/main.ts 函数：run 偏移：+21` |
+| 2 | `dependencies.transport !== "http"` | `run+22` |
+| 3 | `config.value.hopperTargetPath === undefined` | `run+23` |
+| 4 | `recordedOutputCatalog`（源码态恒 `true`，`run+14` 定义、`run+24` 消费；注释「Progressive discovery needs scoped identity…」说明它是给 build 录制输出宣告让位） | `run+14`/`run+24` |
+| 5 | `!scopedProgressiveCatalog`（`run+17~+19`：`mcpToolFamilies` 已设且 profile 为 `hot-cold` 时禁用 deferred） | `run+25` |
+| 6 | `dependencies.createServer === undefined` | `run+26` |
+| 7 | `dependencies.loadOptionalProviders === undefined` | `run+27` |
 
-> **与 01 篇核对**：01 篇 §3 的条件表与本表按同一基线 `1173c0a9d` 实测，六条锚点逐行一致（锚点符号均为 `src/main.ts` 里的 `函数：run`：条件 1 = `run+13`、非 HTTP = `run+14`、Hopper = `run+15`、profile 在 `run+9~+11` 定义 / `run+16` 消费、注入判据 `run+17~+18`）。条件 1 值得单列：`src/recordedMcpCatalog.ts` 里 `RECORDED_MCP_CATALOG_SHA256` 的源码态字面值是 `undefined`（同文件上方注释 `Replaced after compilation by the recorder; source runs use eager composition.`），所以**从源码运行时这条恒不成立、必然走 eager**，deferred 快路径只在被 recorder 改写后的构建产物里可达。
+> **与 01 篇核对**：01 篇 §3 的条件表与本表按同一基线 `ba5e4b5ce0` 实测，七条锚点逐行一致（锚点符号均为 `src/main.ts` 里的 `函数：run`：条件 1 = `run+21`、非 HTTP = `run+22`、Hopper = `run+23`、`recordedOutputCatalog` 在 `run+14` 定义 / `run+24` 消费、`!scopedProgressiveCatalog` = `run+25`、注入判据 `run+26~+27`）。条件 1 值得单列：`src/recordedMcpCatalog.ts` 里 `RECORDED_MCP_CATALOG_SHA256` 的源码态字面值是 `undefined`（同文件上方注释 `Replaced after compilation by the recorder; source runs use eager composition.`），所以**从源码运行时这条恒不成立、必然走 eager**，deferred 快路径只在被 recorder 改写后的构建产物里可达。
 
-不满足即 `(await import("./main/eagerRuntime.js")).runEager(...)`（`run+22~+25`）——eager 模块同样惰性 import，`[推导]` 与 deferred 共享「不为未走的路径付加载成本」的意图。
+不满足即 `(await import("./main/eagerRuntime.js")).runEager(...)`（`run+30~+31`）——eager 模块同样惰性 import，`[推导]` 与 deferred 共享「不为未走的路径付加载成本」的意图。
 
 ### 1.3 `runEntrypoint`：故意不泄露 cause
 
@@ -67,7 +71,7 @@
 }
 ```
 
-意图由注释直接写明（`src/main.ts` 里的 `runEntrypoint+10~+11`）：意外的启动失败不得向 MCP client（其 stdout 承载 JSON-RPC）泄露内部细节。`SERVER_START_FAILED` 文案本身是给 agent 的行动指令（`src/main/messages.ts Const：SERVER_START_FAILED`）：`Do not repeat this startup … run \`rea doctor\``。
+意图由注释直接写明（`src/main.ts` 里的 `runEntrypoint+10~+11`）：意外的启动失败不得向 MCP client（其 stdout 承载 JSON-RPC）泄露内部细节。`SERVER_START_FAILED` 文案本身是给 agent 的行动指令（`src/server/serverStartFailure.ts Const：SERVER_START_FAILED`（:2））：`Do not repeat this startup … run \`rea doctor\``。
 
 ### 1.4 `runMcpHttpEntrypoint` 与 `isDirectEntrypoint`
 
@@ -78,7 +82,7 @@
 3. **在任何异步启动之前**建立 latch 与 exit status（`+27~+28`，`latchSignalShutdown()` 与 `createExitStatus(io.setExitCode)`）；上方注释（`+26`）：`// Latched before any asynchronous startup so a signal cannot end the process without cleanup.`
 4. `runEntrypoint(() => run(httpRuntimeDependencies(endpoint.value, latch, exit)), ...)`（`+30~+34`），`finally { latch.release(); }`（`+36`）。
 
-`src/main.ts 函数：isDirectEntrypoint 偏移：+0~+10` 用 `pathToFileURL(realpathSync(entryPath)).href === moduleUrl` 比较，argv 路径为合成或不存在时返回 false；文件末尾的顶层守卫仅当为真才 `void runEntrypoint()` `[观察]`。注释原文：`Return false when the runtime's argv path is synthetic or no longer exists.`。这使得 `main.ts` 可被测试安全 import `[推导]`。
+`src/process/CurrentEntrypointPath.ts 函数：isDirectEntrypoint 偏移：+0`（:28）用 `pathToFileURL(realpathSync(entryPath)).href === moduleUrl` 比较，argv 路径为合成或不存在时返回 false；文件末尾的顶层守卫仅当为真才 `void runEntrypoint()` `[观察]`。注释原文：`Return false when the runtime's argv path is synthetic or no longer exists.`。这使得 `main.ts` 可被测试安全 import `[推导]`。
 
 ## 2 deferred 与 eager 两条冷启动路径
 
@@ -117,31 +121,29 @@
 
 ### 3.1 数量与命名规律
 
-实测（基线 `1173c0a9d`）：`ls src/server/register*.ts | wc -l` = **69** 个顶层文件（含 `registerPrompts.ts`）。`src/server/` 根目录非测试 `.ts` = **95** 个、根目录 `.test.ts` = **7** 个；根目录总条目 = **107**（含子目录 `environment/`、`http/`、`registerApplicationTools/`、`registerInvestigationTools/`、`registerManagedWorkflowTools/`）。全目录 `.test.ts` 合计 **13** 个（根 7 + 子目录 6）。命名规律：`register<Domain>Tools.ts`（多工具）与 `register<Domain>Tool.ts`（单工具，如 `registerAnalysisViewTool.ts`、`registerByteEntropyTool.ts`、`registerDevicetreeTool.ts`），导出同名函数 `register<Domain>Tools(...)`。三个域用子目录拆文件（`registerApplicationTools/` 下 11 个文件：`compareVersions.ts`、`traceFeature.ts`、`obligationLedger.ts` 等），顶层同名文件负责逐工具绑定。
+实测（基线 `ba5e4b5ce0`，2026-12-12）：6.8.0 的 69 个顶层 `register*.ts` 在 7.0.0 已收敛——现仅存 **2** 个（`registerPrompts.ts` 94 行、`registerSessionTools.ts` 160 行），工具注册改为**统一绑定表**模型：`createServer.ts`（700 行）+ `EvidenceMcpServer.ts`/`EvidenceMcpServerCore.ts`（617 行）/`DeferredEvidenceMcpServer.ts`（403 行）+ `ProgressiveToolCatalog.ts` + `ToolResultDelivery.ts`（1,034 行）+ 7 个 `*ToolBindings.ts`（`browserToolBindings.ts`、`contractToolBindings.ts`、`debuggerToolBindings.ts`、`desktopBuildToolBindings.ts`、`offlineInspectionToolBindings.ts`、`serviceToolBindings.ts`、`sessionToolBindings.ts`）+ 准入文件（`analysisAdmission.ts`、`externalMutationAdmission.ts`、`admittedToolOperation.ts` 等）。`src/server/` 根目录非测试 `.ts` = **53** 个，总条目 = **75**（含子目录 `environment/`、`http/`）；全目录 `.test.ts` 合计 **27** 个。`register<Domain>Tool(s)` 命名规律只对残留的两个文件适用；域级工具的逐工具绑定逻辑移入 `*ToolBindings.ts` 与 `deliver*.ts`（`deliverApplicationExecution.ts`、`deliverInvestigationWorkflow.ts`）。
 
 ### 3.2 `createServer`
 
 `src/server/createServer.ts 函数：createServer 偏移：+0~+80` 签名 `(source: ServerAnalysisSource, options: CreateServerOptions = {}) => EvidenceMcpServer`。文档注释：提供 session 则追加 target 生命周期工具；省略则保留供聚焦测试与嵌入方使用的固定 target 缝。结构：先构造约 40 个应用服务（`createServer+7~+57`，一律 `options.x ?? createXService(environment)` 模式——注入即复用 caller 实例），随后 `outputSchemasOmitted(environment)`（`+10`）与 `selectToolResultDelivery(environment, options.delivery)`（`+12`）、`selectCompactInputSchemaPresentation(environment)` 参与 `createMcpServer(...)`（`+72~+79`；deferred 物化走 `options.mcpServer` 支），再是长串 `register*(server, ...)`：`registerAnalysisSettingsTools(server, analysisSettings)` 在 `createServer+80`，`registerBinaryAnalysisTools(toolContext)`、`registerObservationTools(toolContext)`、`registerGuidedPrompts(server, analysis, session)` 等聚合调用位于其后（未逐行读，见缺口）。
 
-### 3.3 小例子：`registerApkSignatureTools`
+### 3.3 小例子：`inspect_apk_signature` 绑定
 
-`src/server/registerApkSignatureTools.ts`（34 行）三步（`函数：registerApkSignatureTools 偏移：+8~+21`）：
+`src/server/contractToolBindings.ts 函数：registerContractTools 偏移：+0`（:559，docblock：`Register each bound contract from the registry through the shared handler its binding selects. A binding that names no registered contract is refused at startup, so a renamed or removed contract cannot leave a dead handler.`）是唯一注册入口；每个服务的绑定由 `src/server/contractToolBindings.ts 函数：contractServiceBindings 偏移：+0`（:408，docblock：`Bind every named operation of one contract service with one admission.`）产出 `Type：ContractToolBindings`（:341）：
 
 ```ts
-const contract = apkSignatureModule.contract;            // +9：契约来自 composition 模块
-const handler = createEvidenceToolHandler(server,         // +10~+16
-  (input, options) => service.inspect(input, options, { recordEvidence, evidenceById }),
-  logger, recordEvidence, withAdmittedAnalysis);
-server.registerTool(contract.name, toolRegistrationOptions(contract), handler(contract)); // +17~+21
+apkSignature: ((service, retention) => ({
+  inspect_apk_signature: { admission: "sdk", run: (input, options) => service.inspect(input, options, retention) },
+})) satisfies Bind<Pick<ApkSignatureService, "inspect">>,   // offlineInspectionToolBindings.ts:305-312
 ```
 
-文档注释：`Bind the named APK-signature contract to shared validation and session Evidence.`（`registerApkSignatureTools` 上方一行）。
+绑定名与注册表契约名不一致会在启动时被拒（上面 docblock 的 refused-at-startup 语义）；`createServer.ts`（:265/:487）把 `apkSignature` 绑定接进总表。
 
 ### 3.4 复杂例子与契约绑定验证
 
-`src/server/registerInvestigationTools.ts 函数：registerInvestigationTools 偏移：+0~+22`：四个操作族工具逐个 `toolContract("find_changed_behavior")` 等取契约，传入私有注册函数；`函数：registerChangedBehavior 偏移：+0~+30` 内 `server.registerTool(contract.name, applicationToolRegistrationOptions(contract), async (input, context) => runAdmittedToolOperation(server, admission, contract.name, context.mcpReq.signal, async () => {...}))`——handler 参数类型写作 `ReturnType<typeof toolContract<"find_changed_behavior">>`，**每个 handler 绑定一个具名契约且类型精确到该契约** `[观察]`。
+调查类工具的绑定在 `src/server/sessionToolBindings.ts 函数：bindSessionDerivedTools 偏移：+0`（:191）：`find_changed_behavior`（:209）等逐个声明 `admission: "application"` 与 `derive` 函数（:208 注释：`Investigation workflows validate their own raw request.`）；其余 workflow 族由 `函数：bindManagedWorkflowTools`（:280）、`函数：bindApplicationWorkflowTools`（:315）、`函数：bindEnhancedWorkflowTools`（:456）、`函数：bindSessionRecordTools`（:622）分组绑定，最终统一经 `registerContractTools` 注册——**每个绑定键对应一个具名契约** `[观察]`。
 
-通用绑定点在 `src/server/contractToolHandler.ts`：`函数：createEvidenceToolHandler 偏移：+0~+27` 返回 `(contract) => async (input, context) => ...`——**handler 由 contract 参数化生成**；执行流 `logToolExecution` → `operation(input, { signal: context.mcpReq.signal })` → `deliverEvidenceResult`，外层套 `runAdmittedToolOperation`（准入，依赖：`src/server/analysisAdmission.ts` 与 `src/server/admittedToolOperation.ts`）。`函数：deliverEvidenceResult 偏移：+0~+14`：失败走 `server.delivery.toPartialErrorToolResult(result.error, contract.returnsTargetContent, recordEvidence)`，成功 `recordEvidence?.(...)` 后 `toEvidenceToolResult(value, contract, recorded)`——contract 同时决定输入校验、输出投影与错误形态。多操作族走 `函数：createContractToolHandler 偏移：+0~+15`（`service.execute(contract.name, input, options)` 以操作名路由，接口 `Type：ContractToolService`）；带 `detail: "complete"|"summary"` 的走 `函数：createRetainedSummaryToolHandler 偏移：+0~+45`（先 `safeParse` 拆出 `detail`，再 `retainedSummaryDelivery(...).preflight` 与 `projectEvidence`）。AGENTS.md 的「Bind handlers to named contracts with exact types」在这三层得到字面验证 `[观察]`。
+通用绑定点在 `src/server/contractToolHandler.ts`：`函数：createEvidenceToolHandler 偏移：+0~+27` 返回 `(contract) => async (input, context) => ...`——**handler 由 contract 参数化生成**；执行流 `logToolExecution` → `operation(input, { signal: context.mcpReq.signal })` → `deliverEvidenceResult`，外层套 `runAdmittedToolOperation`（准入，依赖：`src/server/analysisAdmission.ts` 与 `src/server/admittedToolOperation.ts`）。`函数：deliverEvidenceResult 偏移：+0~+14`：失败走 `server.delivery.toPartialErrorToolResult(result.error, contract.returnsTargetContent, recordEvidence)`，成功 `recordEvidence?.(...)` 后 `toEvidenceToolResult(value, contract, recorded)`——contract 同时决定输入校验、输出投影与错误形态。多操作族走 `src/server/contractToolBindings.ts 函数：contractServiceBindings 偏移：+0`（:408，一个服务一次 admission 绑定其全部具名操作，接口 `Type：ContractToolService`）；带 `detail: "complete"|"summary"` 的走 `函数：createRetainedSummaryToolHandler 偏移：+0~+45`（先 `safeParse` 拆出 `detail`，再 `retainedSummaryDelivery(...).preflight` 与 `projectEvidence`）。AGENTS.md 的「Bind handlers to named contracts with exact types」在这三层得到字面验证 `[观察]`。
 
 ## 4 两种 transport
 
@@ -229,7 +231,7 @@ profile 两层：入口侧 `REA_MCP_OUTPUT_SCHEMA_PROFILE` 只决定 deferred �
 ### 5.2 progress / cancellation
 
 - **进度：已实现**。`src/server/mcpProgress.ts 函数：mcpProgressReporter 偏移：+0~+26`：读 `context.mcpReq._meta?.progressToken`，无 token 返回 `silentProgressReporter`（`+4`）；有 token 则 `context.mcpReq.notify({ method: "notifications/progress", params: { progressToken, progress: update.sequence, message } })`（`+8~+17`），节流 `{ minimumIntervalMs: 100 }`（`+25`）；注释说明「协议要求每次通知都前进，故发观察计数而不虚构分析总量」（`+13~+15` 原文）。发送失败被吞：`// Progress is observational; transport failure cannot change tool truth.`（`+19~+20`）。
-- **取消：无独立取消 API，走 SDK signal + 簿记清理**。工具 handler 把 `context.mcpReq.signal` 放进 `ExecutionOptions`（`src/server/contractToolHandler.ts 函数：createEvidenceToolHandler 偏移：+16~+22`）；`RequestTrackingMcpServer.runRequest` 在执行前 `signal?.throwIfAborted()`（§4.2）。`src/server/EvidenceMcpServerCore.ts` 在其 transport `onmessage` 包装中拦截 `notifications/cancelled`，对 `pendingTools` / `pendingToolLists` / `pendingCompletions` 调用 `函数：forgetPendingMcpRequest 偏移：+0`，注释原文：`The SDK suppresses replies after cancellation, so send() cannot release this bookkeeping. Keep transport authentication outside retained data.`；`completion/complete` 请求还挂独立 `AbortController` 并经 `currentRequestSignal.run(completion.signal, ...)` 上下文下发 `completion` 取消（同款拦截在 `src/server/environment/targetContentTransport.ts` 的 `onmessage` 包装 `[观察]`）。`src/main/transport.ts` 返回值字段 `cancelled` 表意不同：指「启动被关停 signal 取消」，非请求级取消。
+- **取消：无独立取消 API，走 SDK signal + 簿记清理**。工具 handler 把 `context.mcpReq.signal` 放进 `ExecutionOptions`（`src/server/contractToolHandler.ts 函数：createEvidenceToolHandler 偏移：+16~+22`）；`RequestTrackingMcpServer.runRequest` 在执行前 `signal?.throwIfAborted()`（§4.2）。`src/server/ErrorEvidenceTransport.ts` 在其 `onmessage` 包装中拦截 `notifications/cancelled`（:280-:285），对 `inFlight` 簿记表（:241，原三张 pending 表合并为一张）调用 `src/server/ErrorEvidenceTransport.ts 函数：cancelOwnedRequest 偏移：+0`（:382：`owner.validation?.cancel` 加 `owner.completion?.abort`，`replySettling` 期间不删 id），注释原文：`The SDK suppresses replies after cancellation, so send() cannot release this bookkeeping. Keep transport authentication outside retained data.`；`completion/complete` 请求还挂独立 `AbortController` 并经 `currentRequestSignal.run(completion.signal, ...)`（`src/server/ErrorEvidenceTransport.ts:70`）上下文下发 `completion` 取消（同款拦截在 `src/server/environment/targetContentTransport.ts:35` 的 `onmessage` 包装 `[观察]`）。`src/main/transport.ts` 返回值字段 `cancelled` 表意不同：指「启动被关停 signal 取消」，非请求级取消。
 - **证伪**：`grep -rn "onprogress" src/server src/main --include="*.ts"`（排除 `*.test.ts`）→ **源码中无 `onprogress` 符号**；`grep -rn "progressToken" src/server src/main --include="*.ts"` 的非测试命中仅 `src/server/mcpProgress.ts`；`notifications/cancelled` 非测试命中仅上述两文件。
 
 ## 6 生命周期与清理（与 13 篇交界）
@@ -240,7 +242,7 @@ MCP 侧清理 owner 链条 `[观察]`：进程信号/EOF → `registerShutdown` 
 
 两层：
 
-1. **flag 层**：`src/main/mcpHttpArguments.ts 函数：parseMcpHttpArguments 偏移：+0~+35` 手写解析 `--http`/`--host`/`--port`（支持 `--flag=value` 内联，`函数：splitFlag 偏移：+0~+5`；分离式值以下一个 `-` 开头视为缺失值）。help 只在 flag 位置生效（`parseMcpHttpArguments+7~+8`，`--help`/`-h` 短路返回）；`--host/--port` 缺 `--http` 报错（`+21`）；`--port` 值经 `mcpHttpPortSchema.safeParse`（`+26~+29`）。`Const：MCP_HTTP_OPTIONS`（zod object）是帮助文本与选项形状的单一真相源（文档注释：`The help renderer lists exactly this schema and the parser accepts exactly these flags plus the -h alias.`）；`函数：renderMcpHttpHelp 偏移：+0~+7` 用 `Help.formatCommand`（依赖：`incur`）且 `hideGlobalOptions: true`——分发器入口不接受 Incur 全局选项，hint 说明绑定 URL 以一行 JSON 打到 stderr。
+1. **flag 层**：词法在 `src/cliBuiltinArguments.ts 函数：readMcpHttpCommand 偏移：+0`（:395，模块内；经 `函数：classifyCliEntrypoint 偏移：+0`（:455）在 :463 调用）：`--http`/`--host`/`--port`/`--allowed-hosts` 手写解析，`函数：readMcpHttpOption 偏移：+0`（:379）处理 `--flag=value` 内联与分离式值，产出 `Type：McpHttpCommand`（:357，`help`/`invalid`/flags 三态）。**校验层**在 `src/main/mcpHttpArguments.ts 函数：validateMcpHttpCommand 偏移：+0`（:71）：`--host` 空值拒绝、`--port` 经 `mcpHttpPortSchema.safeParse`、`--allowed-hosts` 经 `mcpAllowedHostsTextSchema.safeParse`。`src/main/mcpHttpArguments.ts Const：MCP_HTTP_OPTIONS`（:18，zod object）是帮助文本与选项形状的单一真相源；`src/main/mcpHttpArguments.ts 函数：renderMcpHttpHelp 偏移：+0`（:45）用 `Help.formatCommand` 且 `hideGlobalOptions: true`——分发器入口不接受 Incur 全局选项，hint 说明绑定 URL 以一行 JSON 打到 stderr。
 2. **端点层**：`src/config/mcpHttpEndpoint.ts 函数：parseMcpHttpEndpoint 偏移：+0~+32`。优先级：**显式 overrides（来自 flag）> 环境变量 `MCP_HOST`/`MCP_PORT` > 默认值**。字证：`let host = overrides.host ?? DEFAULT_MCP_HTTP_HOST`（`+5`），随后仅当 `overrides.host === undefined && environment.MCP_HOST !== undefined` 才尝试环境变量（`+7~+15`，port 同构 `+16~+24`）——即**命令行 flag 压环境变量**，环境变量解析失败累积为 `ConfigurationError` 而非回退默认。默认 `Const：DEFAULT_MCP_HTTP_HOST` = `127.0.0.1`（注释：loopback 默认保持 local-only 直到 operator 显式退出）；`Const：DEFAULT_MCP_HTTP_PORT` = 0（注释：0 请求临时端口，由 listening 日志行回报实际值）。监听端口允许 0 而连接端点不允许的区分在 `Const：mcpHttpListenerPortSchema` 注释；`Const：mcpHttpPortSchema` 拒绝前导零十进制文本。
 
 `runMcpHttpEntrypoint` 只把**显式给出的** flag 传成 overrides（`src/main.ts 函数：runMcpHttpEntrypoint 偏移：+17~+20`），未给出的留给环境变量层。
@@ -259,7 +261,7 @@ MCP 侧清理 owner 链条 `[观察]`：进程信号/EOF → `registerShutdown` 
 | session 交接时旧 session 仍有运行请求 | 排空至多 10s，超时抛带 retry 文案的约束错误 | `src/server/http/serveStreamableHttp.ts 函数：SessionDrainTimeoutError 偏移：+1~+7` |
 | 结果超 Node 字符串上限 | 编码前拒发，`constraint: "string-length"`，不截断 | `src/server/toolResultEncoding.ts 函数：encodeToolResult 偏移：+19~+28` |
 | progress 通知发送失败 | 吞掉，不影响工具结果 | `src/server/mcpProgress.ts 函数：mcpProgressReporter 偏移：+18~+22` |
-| 取消后 SDK 抑制回复 | `notifications/cancelled` 主动清理 pending 簿记 | `src/server/EvidenceMcpServerCore.ts 函数：forgetPendingMcpRequest` |
+| 取消后 SDK 抑制回复 | `notifications/cancelled` 主动清理 pending 簿记 | `src/server/ErrorEvidenceTransport.ts 函数：cancelOwnedRequest 偏移：+0`（:382） |
 
 ## 问题清单
 
@@ -272,9 +274,9 @@ MCP 侧清理 owner 链条 `[观察]`：进程信号/EOF → `registerShutdown` 
 
 ## 已知缺口
 
-1. `src/server/createServer.ts`（1,324 行）仅读签名区与注册前段；69 个顶层注册器只精读 2 个（`registerApkSignatureTools.ts` 全文、`registerInvestigationTools.ts` 前 90 行），其余按同一模式推断处均已标 `[推导]`。
-2. `ToolResultDelivery.ts`（259 行）、`EvidenceMcpServerCore.ts`（743 行，仅读 onmessage 拦截段与 `forgetPendingMcpRequest` 附近）、`DeferredEvidenceMcpServer.ts`（321 行，未读；`materialize`/`ownRuntimeCleanup`/`closePartialRuntime` 语义仅从调用方视角推得）、`EvidenceMcpServer.ts` 未读。
-3. `src/main/shutdown.ts`（153 行）、`StdioStartupInput.ts`（117 行）、`startup.ts`（33 行）未逐行读；`createShutdown` 的阶段顺序与 EOF 细节未展开。
+1. `src/server/createServer.ts`（700 行）仅读签名区与注册前段；7.0.0 的注册模型（2 个残留 `register*.ts` + 7 个 `*ToolBindings.ts` + `deliver*.ts`）只精读部分绑定文件，其余按同一模式推断处均已标 `[推导]`。
+2. `ToolResultDelivery.ts`（1,034 行）、`EvidenceMcpServerCore.ts`（617 行，仅读 onmessage 拦截段与 `forgetPendingMcpRequest` 附近）、`DeferredEvidenceMcpServer.ts`（403 行，未读；`materialize`/`ownRuntimeCleanup`/`closePartialRuntime` 语义仅从调用方视角推得）、`EvidenceMcpServer.ts` 未读。
+3. `src/main/shutdown.ts`（170 行）、`StdioStartupInput.ts`（124 行）、`startup.ts`（33 行）未逐行读；`createShutdown` 的阶段顺序与 EOF 细节未展开。
 4. `src/server/http/` 的 `nodeHttpBridge.ts`、`NodeHttpRequestOwner.ts`、`listenHttpServer.ts` 未读；`serveStreamableHttp.ts` 只读前 240 行 + 关键符号点，`LiveSession` 会话交接完整状态机与 `stagedClose` 其余阶段未走读。
 5. compact/full 与 output-schema 省略的投影细则（`selectCompactInputSchemaPresentation`、`outputSchemasOmitted`、`src/config/mcpResponseBudget.ts`、`src/config/mcpInputSchemaProfile.ts`）未读——当前源码无法确定具体裁剪规则。
 6. `register*` 各文件的工具准入分级（`externalMutationAdmission.ts`、`sessionAvailabilityPolicy.ts`）未读，本篇只在 handler 层看到 `runAdmittedToolOperation` 调用点。
@@ -282,19 +284,19 @@ MCP 侧清理 owner 链条 `[观察]`：进程信号/EOF → `registerShutdown` 
 ## 源码索引
 
 ```
-src/main.ts:run:89
-src/main.ts:runEntrypoint:118
-src/main.ts:httpRuntimeDependencies:42
-src/main.ts:runMcpHttpEntrypoint:152
-src/main.ts:isDirectEntrypoint:193
-src/main.ts:runtimeDependencies:30
+src/main.ts:run:101
+src/main.ts:runEntrypoint:155
+src/main.ts:httpRuntimeDependencies:54
+src/main.ts:runMcpHttpEntrypoint:195
+`src/main.ts:isDirectEntrypoint:7`
+src/main.ts:runtimeDependencies:32
 src/recordedMcpCatalog.ts:RecordedMcpCatalog:12
-src/recordedMcpCatalog.ts:RECORDED_MCP_CATALOG_SHA256:25
-src/main/deferredRuntime.ts:readCatalog:25
-src/main/deferredRuntime.ts:initializeRuntime:48
-src/main/deferredRuntime.ts:runDeferred:120
-src/main/eagerRuntime.ts:runEager:27
-src/main/transport.ts:startMcpTransport:34
+src/recordedMcpCatalog.ts:RECORDED_MCP_CATALOG_SHA256:34
+src/main/deferredRuntime.ts:readCatalog:40
+src/main/deferredRuntime.ts:initializeRuntime:55
+src/main/deferredRuntime.ts:runDeferred:145
+src/main/eagerRuntime.ts:runEager:29
+src/main/transport.ts:startMcpTransport:36
 src/main/processShutdown.ts:registerProcessShutdown:34
 src/main/processShutdown.ts:registerSignalShutdown:54
 src/main/processShutdown.ts:latchSignalShutdown:72
@@ -302,33 +304,33 @@ src/main/processShutdown.ts:createExitStatus:102
 src/main/OwnedMcpServers.ts:OwnedMcpServers:2
 src/main/types.ts:McpServe:22
 src/main/types.ts:RuntimeDependencies:27
-src/main/messages.ts:SERVER_START_FAILED:7
-src/main/mcpHttpArguments.ts:parseMcpHttpArguments:66
-src/main/mcpHttpArguments.ts:renderMcpHttpHelp:36
-src/main/mcpHttpArguments.ts:splitFlag:58
-src/main/mcpHttpArguments.ts:MCP_HTTP_OPTIONS:13
-src/config/mcpHttpEndpoint.ts:DEFAULT_MCP_HTTP_HOST:10
-src/config/mcpHttpEndpoint.ts:DEFAULT_MCP_HTTP_PORT:12
-src/config/mcpHttpEndpoint.ts:parseMcpHttpEndpoint:38
-src/server/createServer.ts:createServer:443
-src/server/registerApkSignatureTools.ts:registerApkSignatureTools:12
-src/server/registerInvestigationTools.ts:registerInvestigationTools:31
-src/server/registerInvestigationTools.ts:registerChangedBehavior:57
-src/server/contractToolHandler.ts:deliverEvidenceResult:32
-src/server/contractToolHandler.ts:createContractToolHandler:52
-src/server/contractToolHandler.ts:createRetainedSummaryToolHandler:70
-src/server/contractToolHandler.ts:createEvidenceToolHandler:118
+`src/server/serverStartFailure.ts:SERVER_START_FAILED:2`
+src/main/mcpHttpArguments.ts:validateMcpHttpCommand:71
+src/main/mcpHttpArguments.ts:renderMcpHttpHelp:45
+src/cliBuiltinArguments.ts:readMcpHttpCommand:395
+src/main/mcpHttpArguments.ts:MCP_HTTP_OPTIONS:18
+src/config/mcpHttpEndpoint.ts:DEFAULT_MCP_HTTP_HOST:14
+src/config/mcpHttpEndpoint.ts:DEFAULT_MCP_HTTP_PORT:16
+src/config/mcpHttpEndpoint.ts:parseMcpHttpEndpoint:66
+src/server/createServer.ts:createServer:155
+src/server/offlineInspectionToolBindings.ts:inspect_apk_signature:306
+src/server/contractToolBindings.ts:registerContractTools:559
+src/server/sessionToolBindings.ts:find_changed_behavior:209
+src/server/contractToolHandler.ts:deliverEvidenceResult:59
+src/server/contractToolBindings.ts:contractServiceBindings:408
+src/server/contractToolHandler.ts:createRetainedSummaryToolHandler:100
+src/server/contractToolHandler.ts:createEvidenceToolHandler:174
 src/server/RequestTrackingMcpServer.ts:RequestTrackingMcpServer:13
 src/server/RequestTrackingMcpServer.ts:enableRequestTracking:18
 src/server/RequestTrackingMcpServer.ts:runRequest:60
 src/server/RequestTrackingMcpServer.ts:drainRequests:76
-src/server/http/serveStreamableHttp.ts:MCP_HTTP_PATH:38
-src/server/http/serveStreamableHttp.ts:isLoopbackAddress:87
-src/server/http/serveStreamableHttp.ts:hostHeaderAllowlist:99
-src/server/http/serveStreamableHttp.ts:SessionDrainTimeoutError:136
-src/server/http/serveStreamableHttp.ts:classifyInitializePost:201
-src/server/http/serveStreamableHttp.ts:LiveSession:229
-src/server/http/serveStreamableHttp.ts:serveStreamableHttp:467
+src/server/http/serveStreamableHttp.ts:MCP_HTTP_PATH:50
+src/server/http/serveStreamableHttp.ts:isLoopbackAddress:93
+src/server/http/serveStreamableHttp.ts:hostHeaderAllowlist:105
+src/server/http/serveStreamableHttp.ts:SessionDrainTimeoutError:139
+src/server/http/serveStreamableHttp.ts:classifyInitializePost:204
+src/server/http/serveStreamableHttp.ts:LiveSession:232
+src/server/http/serveStreamableHttp.ts:serveStreamableHttp:535
 src/server/toolResultEncoding.ts:NODE_MAX_STRING_LENGTH:7
 src/server/toolResultEncoding.ts:MCP_RESULT_STRING_LIMIT:10
 src/server/toolResultEncoding.ts:UNTRUSTED_CONTENT_INSTRUCTIONS:29
@@ -336,10 +338,10 @@ src/server/toolResultEncoding.ts:TARGET_CONTENT_RESULT_META:32
 src/server/toolResultEncoding.ts:carriesTargetContentMarker:40
 src/server/toolResultEncoding.ts:ToolResultRepresentations:62
 src/server/toolResultEncoding.ts:measureMcpResultWithinBudget:75
-src/server/toolResultEncoding.ts:encodeToolResult:95
+src/server/toolResultEncoding.ts:encodeToolResult:148
 src/server/mcpProgress.ts:mcpProgressReporter:13
-src/server/EvidenceMcpServerCore.ts:forgetPendingMcpRequest:139
-src/process/snapshotEnvironment.ts:snapshotEnvironment:18
+src/server/ErrorEvidenceTransport.ts:cancelOwnedRequest:382
+src/process/snapshotEnvironment.ts:snapshotEnvironment:29
 ```
 
 ## 相关篇

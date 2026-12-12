@@ -1,5 +1,7 @@
 # 17 · Native 与调试器 Provider 族
 
+> 版本基线同 [00 §9](00-docs-style-guide.md#9-版本基线)（提交 `ba5e4b5ce040adcafa42dce0c127cc1ae8dd08be`，`rea-agents@7.0.0`）；本篇锚点已于 2026-12-12 按当前工作区源码复核（anchor-check issues: 0）。
+
 > 一句话定位：`src/native/`、`src/gdb/`、`src/rizin/`、`src/objdump/`、`src/frida/` 这五个 provider 目录，加上 `bridge/native/`、`bridge/pwntools/`、`bridge/pwndbg/` 三座 Python 桥，把「外部可执行文件 + 子进程 + 注入到引擎内部的脚本」统一包装成 application 层可调用的一次性命令端口或长会话端口。
 >
 > 边界澄清：本篇**不讲** Ghidra/IDA/Hopper/JEB/Cutter（[15](15-深度Provider-Hopper与Ghidra.md)、[16](16-深度Provider-IDA-Kuna-JEB-Cutter.md)），**不讲** `src/process/` 的子进程监督与所有权实现本体（[13](13-Process层-子进程监督与所有权.md)），**不讲** `src/composition/` 的装配根全貌（[11](11-Composition层-生产装配根.md)）。本篇只讲这一族「怎么把外部工具变成端口」。
@@ -11,7 +13,7 @@
 3. **Frida 不走 `bridge/`**：`bridge/` 下没有 frida 目录，`src/frida/FridaInstrumentationManager.ts` 以 `import type { ... } from "frida"` 只引类型，运行时靠可注入的 loader 取 `DeviceManager`（`函数：FridaInstrumentationManager 偏移：+0`，同类内有 `Const：deviceManagerLoader`）。它是这一族里唯一「引擎直接跑在本进程内」的成员。
 4. **三座 Python 桥的帧协议是同一种形状：文件式 JSON，不是 stdio JSON-line**。约定为 `request.json` → `reply.json` + `limits.json` + 单字节 marker 文件（`src/native/pwntools/PwntoolsDecoder.ts` 的 `函数：PwntoolsCommand 偏移：+0` 之下的 `Const：requestPath` / `Const：replyPath`，以及 `bridge/pwntools/layout.py` `函数：resource_exit 偏移：+3`）。
 5. **只读边界不统一**：pwntools layout 与 recorded-core、pwndbg core-context 是「离线读制品」（`bridge/pwntools/recorded_crash_impl.py 函数：inspect_core 偏移：+118` 直接回写 `target_execution: "not-performed"`）；LLDB tracer **会启动目标进程**（`bridge/native/rea_lldb_tracer.py` 模块 docstring：`It launches one owned process`）；GDB/Rizin 会话接受调用方给的任意命令，是否写目标取决于命令本身，源码没有禁令。
-6. 缺工具/缺绑定**一律降级为 capability-unavailable 类错误并给出配置指引**，不是抛栈：`src/gdb/GdbSessionManager.ts Class：GdbExecutableRefusal`（gdb 侧的可执行文件拒绝错误）、`src/native/pwntools/PwntoolsDecoder.ts` 的 `Set REA_PWNTOOLS_PYTHON ...` 指引、`src/native/pwndbg/PwndbgCoreContext.ts 函数：inspectPwndbgCore 偏移：+30` 处的 `AnalysisCapabilityUnavailableError("pwndbg-core", ...)`。
+6. 缺工具/缺绑定**一律降级为 capability-unavailable 类错误并给出配置指引**，不是抛栈：`src/gdb/GdbSessionManager.ts 函数：gdbLaunchUnavailable`（gdb 侧的可执行文件拒绝错误）、`src/native/pwntools/PwntoolsDecoder.ts` 的 `Set REA_PWNTOOLS_PYTHON ...` 指引、`src/native/pwndbg/PwndbgCoreContext.ts 函数：inspectPwndbgCore 偏移：+30` 处的 `AnalysisCapabilityUnavailableError("pwndbg-core", ...)`。
 
 ## 1 本篇怎么选的：体量与深读清单
 
@@ -80,8 +82,8 @@
 | 持久 GDB 会话 | `函数：start 偏移：+0`（`src/gdb/GdbSessionManager.ts`） | **无独立 Port 接口**；register 直接 `import type { GdbSessionManager }` | `src/server/createServer.ts` 、`src/cli/reverseEngineeringCommands.ts` | `start_gdb_session` / `gdb_console` / `gdb_session_status` / `close_gdb_session` |
 | 持久 Rizin 调试会话 | `src/rizin/RizinDebugSessionManager.ts` `函数：start 偏移：+0` | **无独立 Port 接口** | `src/server/createServer.ts` 、`src/cli/reverseEngineeringCommands.ts` | `start_rizin_debug_session` / `rizin_debug_command` / `rizin_debug_session_status` / `close_rizin_debug_session` |
 | Frida 运行时 instrumentation | `src/frida/FridaInstrumentationManager.ts 函数：FridaInstrumentationManager 偏移：+0` | `Type：FridaInstrumentationPort`（`src/application/frida/FridaInstrumentationPort.ts`） | **不经 composition**：`src/server/createServer.ts`  与 `src/cli/fridaCommands.ts`  默认参数 | `list_frida_devices` … `instrument_with_frida`（10 个，`src/server/registerFridaTools.ts`） |
-| ELF 内存布局解码 | `src/native/pwntools/PwntoolsLayoutProvider.ts 函数：PwntoolsLayoutProvider 偏移：+0` | `BinaryLayoutPort` + `BinaryLayoutService` | `src/composition/binaryDiagnostics.ts 函数：createBinaryLayoutService 偏移：+3` | 见 `src/server/registerNativeTools.ts`（本篇未展开，§已知缺口） |
-| Linux core 崩溃现场 | `src/native/pwntools/PwntoolsRecordedCrashProvider.ts`（接口级）+ `函数：inspectPwndbgCore 偏移：+0`（`src/native/pwndbg/PwndbgCoreContext.ts`） | `RecordedCrashService` | `src/composition/binaryDiagnostics.ts 函数：createRecordedCrashService 偏移：+3` | `src/server/registerRecordedCrashTools.ts` |
+| ELF 内存布局解码 | `src/native/pwntools/PwntoolsLayoutProvider.ts 函数：PwntoolsLayoutProvider 偏移：+0` | `BinaryLayoutPort` + `BinaryLayoutService` | `src/composition/binaryDiagnostics/binaryLayout.ts 函数：createBinaryLayoutService 偏移：+3` | 见 `src/server/registerNativeTools.ts`（本篇未展开，§已知缺口） |
+| Linux core 崩溃现场 | `src/native/pwntools/PwntoolsRecordedCrashProvider.ts`（接口级）+ `函数：inspectPwndbgCore 偏移：+0`（`src/native/pwndbg/PwndbgCoreContext.ts`） | `RecordedCrashService` | `src/composition/binaryDiagnostics/recordedCrash.ts 函数：createRecordedCrashService 偏移：+3` | `src/server/registerRecordedCrashTools.ts` |
 | macOS 原生调用观测 | `函数：LldbCallTracer 偏移：+0` | `NativeCallTracer`（被 `implements`） | `src/native/NativeMacOSProvider.ts`  的 `tracerFactory` | `src/cli/nativeCallCommands.ts`、`src/server/registerNativeTools.ts` |
 
 三个值得记住的结论：
@@ -164,13 +166,13 @@ lldb --batch --no-lldbinit --no-use-colors \
 | GNU objdump | **静态读取**：`-i` 架构列表、`-f` 文件头、`-h` 节头、`-t` 符号、`-r` 重定位、`-W -WN/-WK` DWARF、`-d`/`-D` 反汇编、`--disassemble=<sym>` 单符号 | `src/objdump/ObjdumpCommand.ts 函数：objdumpCommand 偏移：+7`（`follow_debug_links ? "-WK" : "-WN"`）、`偏移：+16`（路径最后追加） | REA 侧解析；provider 不解析 |
 | Rizin（一次性） | 静态命令执行，`-c <command>` 由 caller 给；默认关颜色保留插件能力 | `函数：rizinCommand 偏移：+1~+7`：`-N -q -e scr.color=0 -c <cmd> <path>` | 输出原样作为 Evidence（`函数：createRizinCommandEvidence 偏移：+0`） |
 | Rizin（调试会话） | **活体调试**：`-d`，且用 tty 做 stdout/stderr 身份校验 | `偏移：+1~+7` 见索引 `:arguments_:420`：`-N -0 -d -R stdout=<tty> -R stderr=<tty> -e dbg.exitkills=false [-D <backend>] <path>` | 会话内命令输出；完成判据用 marker（索引 `:marker:686`） |
-| GDB（会话） | **活体调试 + MI 机器接口**；不是纯静态工具 | `函数：#startProtocol 偏移：+16`：`--nx --quiet --interpreter=<miVersion>`；console 命令在 `函数：execute 偏移：+43` 处包成 `-interpreter-exec console <miQuote>` | MI 文本由 provider 自己解析（`函数：gdbMiGroupsListSpan 偏移：+0`、`函数：snapshotGdbCommandRecords 偏移：+0`） |
+| GDB（会话） | **活体调试 + MI 机器接口**；不是纯静态工具 | `函数：#startProtocol 偏移：+16`：`--nx --quiet --interpreter=<miVersion>`；console 命令在 `函数：execute 偏移：+43` 处包成 `-interpreter-exec console <miQuote>` | MI 文本由 provider 自己解析（`函数：parseGdbMiResultRecord 偏移：+0`、`函数：snapshotGdbCommandRecords 偏移：+0`） |
 | pwntools | ELF **布局**（离线）、Linux **core 崩溃现场**（离线） | 由 `REA_PWNTOOLS_PYTHON` 指定的 Python + `bridge/pwntools/*.py` | 结构化 reply 由 `Type：replySchema`（`src/native/pwndbg/PwndbgCoreContext.ts`）校验 |
 | pwndbg | core 里的 **内存映射/vmmap** 视角 | `bridge/pwndbg/launch_impl.py 函数：launch 偏移：+8` | reply 结构化，版本硬钉 `pwndbg2026.09.15` |
 
 三个必须记住的差异：
 
-- **只有 GDB/Rizin-debug 会「反汇编 + 附着活进程」**：二者都是持久会话（`src/gdb/GdbSessionManager.ts` 的 `Const：DEFAULT_MAX_SESSIONS`、`Const：MAX_PENDING_GDB_COMMANDS`；`src/rizin/RizinDebugSessionManager.ts` 的 `Const：MAX_SESSIONS`、`Const：MAX_PENDING_COMMANDS`），有帧/输出上限（`Const：MAX_COMMAND_OUTPUT_BYTES` 16 MiB、`Const：MAX_MI_LINE_BYTES`、`Const：MAX_FRAME_BYTES`）。
+- **只有 GDB/Rizin-debug 会「反汇编 + 附着活进程」**：二者都是持久会话（会话数与待处理命令上限经 `src/config/debuggerSessionLimits.ts` 的 `Const：DEFAULT_DEBUGGER_MAX_SESSIONS_LIMIT`、`Const：DEFAULT_DEBUGGER_MAX_PENDING_COMMANDS_LIMIT` 统一供给，两个 manager 各持同形的 `#maxSessions`/`#maxPendingCommands`），有帧/输出上限（`src/gdb/GdbSessionManager.ts` 的 `Const：MAX_COMMAND_OUTPUT_RECORDS`、`Const：MAX_MI_LINE_BYTES`；`src/rizin/RizinDebugSessionManager.ts` 的 `Const：MAX_FRAME_BYTES`；共享输出默认 `src/domain/analysisResourceLimits.ts` 的 `Const：DEFAULT_DEBUGGER_MAX_COMMAND_OUTPUT_BYTES` 16 MiB）。
 - **崩溃现场是离线读制品**，不是现场调试：core 侧走 pwntools/pwndbg，两者 profile 上都要求「ELF64/`ET_CORE`/x86-64 或 AArch64」，且明确 `target_execution: not-performed`。
 - **objdump 的 29 行不是缺失，是分工**：identity（`version: null` 表示版本由调用时探测，`[推导]`）+ 纯 argv 构造 + `absoluteCallerPath` 归一。反证尝试：`grep -n "child_process\|spawn\|ProviderProcess" src/objdump/ObjdumpCommand.ts` 无命中，说明它**不可能**自己派生进程；解析与执行都不在本目录。
 
@@ -178,7 +180,7 @@ lldb --batch --no-lldbinit --no-use-colors \
 
 `FridaInstrumentationPort` 的声明与消费：
 
-- 端口：`src/application/frida/FridaInstrumentationPort.ts 函数：FridaInstrumentationPort 偏移：+0`，方法集合是 `listDevices / listProcesses / startSession / loadScript / resumeSession / unloadScript / ...`，返回一律 `Result<T, AnalysisError>`。
+- 端口：`src/ports/frida/FridaInstrumentationPort.ts 函数：FridaInstrumentationPort 偏移：+0`，方法集合是 `listDevices / listProcesses / startSession / loadScript / resumeSession / unloadScript / ...`，返回一律 `Result<T, AnalysisError>`。
 - 目标选择是**判别联合**，attach 与 spawn 各自带必填字段：`Type：StartFridaSessionInput`（`{ mode: "attach", pid }` 或 `{ mode: "spawn", program, argv? }`）。
 - 脚本来源同样二选一：`Type：FridaScriptSource`（`sourceKind: "inline" | "file"`）。
 - 观测带溯源：`Type：FridaScriptObservation` 里的 `sourceSha256` 注释写明「Digest of selected file bytes, or the inline source encoded as UTF-8」。
@@ -215,7 +217,7 @@ src/server/createServer.ts:580  fridaInstrumentation.closeAll()
 
 | 触发 | 返回 | 保留 partial facts？ | 锚点 |
 |---|---|---|---|
-| GDB 可执行文件不可启动（宿主拒绝） | `GdbExecutableRefusal`（`AnalysisCapabilityUnavailableError` 子类），userMessage 带 systemCode，remediation 指向 `REA_GDB_COMMAND` | 是（错误对象带命令与环境事实） | `src/gdb/GdbSessionManager.ts 函数：GdbExecutableRefusal 偏移：+0`，注释「A host executable refusal cannot be repaired by changing MI dialect」 |
+| GDB 可执行文件不可启动（宿主拒绝） | 直接抛 `AnalysisCapabilityUnavailableError`，userMessage 携带启动失败原因，remediation 指向 `REA_GDB_COMMAND` | 是（错误对象带命令与环境事实） | `src/gdb/GdbSessionManager.ts 函数：gdbLaunchUnavailable 偏移：+0`，注释「The selected GDB executable could not be started」 |
 | GDB 命令超时 | `函数：GdbCommandTimeoutError 偏移：+0`（`AnalysisTimeoutError`），并有 `函数：fixedDeadlineGuidance 偏移：+0` 与 `函数：copiedTimeoutGuidance 偏移：+0` 两套指引文案 | 会话仍在，命令记录可读 | `src/gdb/GdbSessionManager.ts` |
 | pwntools 未配置 | 指引文案「`Set REA_PWNTOOLS_PYTHON to an absolute caller-supplied Python executable ... REA never installs Python or packages`」；`executablePath` 取 `REA_PWNTOOLS_PYTHON ?? ""` | 不适用（未起进程） | `src/native/pwntools/PwntoolsDecoder.ts`（索引 `:executablePath:258`、） |
 | Python 侧 OOM / 输出超预算 | 退出码 + marker（`M`/`F`）；`reply.json` 被替换为 `{"ok":false,"reason":"output-limit"}` | 是：`limits.json` 记录生效 rlimits，`"limitations"` 追加说明「Inherited tighter limits are retained」 | `bridge/pwntools/decoder_runtime.py 函数：main 偏移：+10~+29` |
@@ -224,7 +226,7 @@ src/server/createServer.ts:580  fridaInstrumentation.closeAll()
 | LLDB 起不来（preparation-failed） | `函数：lldbPreparationFailure 偏移：+0`，注释说明「LLDB was never spawned. Release only this tracer's runtime」 | 不适用 | `src/native/LldbCallTracer.ts`（索引 `:exited:656`） |
 | LLDB 被取消/目标还在 | 读回 `result.json` 与观测 journal，`retained.targetStopped` 与 `ensureTerminated` 决定资源是否**被保留**（`Const：RetainedLldbResources`、`函数：lldbCleanupResources 偏移：+0`） | 是：`函数：partialNativeObservation 偏移：+0` 专门产 partial observation | `src/native/LldbCallTracer.ts` |
 | 目标不可调试（macOS 权限/hardened runtime） | `src/native/LldbCallTracer.ts Const：ATTACH_REMEDIATION` 文案；不可启动分支由 `函数：tracerFailure 偏移：+40` 生成 `lldb-target-unloadable` 前缀（该串是错误消息文本，不是符号名） | 是，`inspect_signature` 结果被引用 | `src/native/LldbCallTracer.ts` |
-| Rizin tty 身份不符 / 取消在 realpath 之前 | `函数：rizinCancellation 偏移：+0`（`start_rizin_debug_session`），注释「Cancellation may arrive while realpath/open/stat are pending, and must prevent the debugger spawn」 | 是（保留 launch provenance 限制文案 `Const：RIZIN_LAUNCH_PROVENANCE_LIMITATION`） | `src/rizin/RizinDebugSessionManager.ts`（索引 `:isatty:386`、`:arguments_:420`） |
+| Rizin tty 身份不符 / 取消在 realpath 之前 | `函数：rizinCancellationReason 偏移：+0`（`start_rizin_debug_session`），注释「Cancellation may arrive while realpath/open/stat are pending, and must prevent the debugger spawn」 | 是（保留 launch provenance 限制文案 `src/rizin/RizinDebugEvidence.ts` `Const：RIZIN_LAUNCH_PROVENANCE_LIMITATION`） | `src/rizin/RizinDebugSessionManager.ts`（索引 `:isatty:386`、`:arguments_:420`） |
 | Frida 模块装载失败 | `availabilityFailure()` 返回 `OptionalProviderLoadFailure`，server 记录为 optional 失败 | 是（不影响其它工具注册） | `src/server/createServer.ts`（索引 `:fridaInstrumentation:384`） |
 | Frida 取消在 loadScript 中途 | `函数：FridaScriptLoadCancelledError 偏移：+0`，携带 `script` 观测与 `scriptHandleAcquired` | 是 | `src/application/frida/FridaInstrumentationPort.ts` |
 
@@ -269,82 +271,82 @@ src/server/createServer.ts:580  fridaInstrumentation.closeAll()
 
 ## 源码索引
 
-- `src/objdump/ObjdumpCommand.ts:objdumpCommand:11`
-- `src/rizin/RizinCommand.ts:rizinCommand:11`
-- `src/rizin/RizinDebugSessionManager.ts:MAX_SESSIONS:37`
-- `src/rizin/RizinDebugSessionManager.ts:RizinDebugSessionManager:254`
-- `src/rizin/RizinDebugSessionManager.ts:start:293`
-- `src/rizin/RizinDebugSessionManager.ts:isatty:386`
-- `src/rizin/RizinDebugSessionManager.ts:arguments_:420`
-- `src/rizin/RizinDebugSessionManager.ts:launched:435`
-- `src/rizin/RizinDebugSessionManager.ts:marker:686`
-- `src/rizin/RizinDebugSessionManager.ts:REA_RIZIN_COMMAND:283`
-- `src/composition/reverseEngineering.ts:createReverseEngineeringCommandPort:14`
-- `src/composition/reverseEngineering.ts:REA_OBJDUMP_COMMAND:20`
-- `src/composition/reverseEngineering.ts:objdumpCommand:24`
-- `src/composition/reverseEngineering.ts:rizinCommand:34`
-- `src/composition/binaryDiagnostics.ts:createBinaryLayoutService:59`
-- `src/composition/binaryDiagnostics.ts:BinaryLayoutService:62`
-- `src/composition/binaryDiagnostics.ts:createRecordedCrashService:65`
-- `src/composition/binaryDiagnostics.ts:RecordedCrashService:68`
-- `src/application/reverse/ReverseEngineeringCommandPort.ts:ReverseEngineeringCommandPort:16`
-- `src/application/reverse/ReverseEngineeringService.ts:ReverseEngineeringService:107`
-- `src/application/frida/FridaInstrumentationPort.ts:StartFridaSessionInput:35`
-- `src/application/frida/FridaInstrumentationPort.ts:FridaScriptSource:45`
-- `src/application/frida/FridaInstrumentationPort.ts:FridaScriptLoadCancelledError:73`
-- `src/application/frida/FridaInstrumentationPort.ts:FridaSessionStatus:87`
-- `src/application/frida/FridaInstrumentationPort.ts:FridaInstrumentationPort:103`
-- `src/frida/FridaInstrumentationManager.ts:FridaInstrumentationManager:125`
-- `src/frida/FridaInstrumentationManager.ts:deviceManagerLoader:121`
-- `src/server/registerFridaTools.ts:instrument:36`
-- `src/server/registerGdbTools.ts:GdbSessionManager:4`
-- `src/server/registerGdbTools.ts:start:38`
-- `src/server/registerRizinDebugTools.ts:RizinDebugSessionManager:7`
-- `src/server/registerRizinDebugTools.ts:start:31`
-- `src/server/registerReverseEngineeringTools.ts:objdump:45`
-- `src/server/registerReverseEngineeringTools.ts:rizin:46`
-- `src/server/createServer.ts:fridaInstrumentation:258`
-- `src/server/createServer.ts:fridaInstrumentation:384`
-- `src/server/createServer.ts:gdbSessions:536`
-- `src/server/createServer.ts:rizinDebugSessions:539`
-- `src/server/createServer.ts:fridaInstrumentation:551`
-- `src/server/createServer.ts:fridaInstrumentation:580`
-- `src/cli.ts:fridaInstrumentation:81`
-- `src/cli.ts:registerFridaCommands:151`
-- `src/cli/fridaCommands.ts:provider:29`
-- `src/cli/reverseEngineeringCommands.ts:GdbSessionManager:128`
-- `src/cli/reverseEngineeringCommands.ts:manager:398`
-- `src/native/NativeMacOSProvider.ts:LldbCallTracer:170`
-- `src/native/LldbCallTracer.ts:LLDB_REQUIREMENT:68`
-- `src/native/LldbCallTracer.ts:BRIDGE:89`
-- `src/native/LldbCallTracer.ts:LldbCallTracer:201`
-- `src/native/LldbCallTracer.ts:command:637`
-- `src/native/LldbCallTracer.ts:rea_trace:639`
-- `src/native/LldbCallTracer.ts:exited:656`
-- `src/native/LldbCallTracer.ts:quote:948`
-- `src/native/LldbCallTracer.ts:partialNativeObservation:1036`
-- `src/native/LldbCallTracer.ts:lldbRuntimePaths:1114`
-- `src/native/pwntools/PwntoolsDecoder.ts:executablePath:258`
-- `src/native/pwntools/PwntoolsDecoder.ts:requestPath:330`
-- `src/native/pwntools/PwntoolsDecoder.ts:replyPath:332`
-- `src/native/pwntools/PwntoolsDecoder.ts:command:361`
-- `src/native/pwntools/PwntoolsLayoutProvider.ts:PwntoolsLayoutProvider:15`
-- `src/native/pwndbg/PwndbgCoreContext.ts:OPERATION:35`
-- `src/native/pwndbg/PwndbgCoreContext.ts:inspectPwndbgCore:52`
-- `src/native/pwndbg/PwndbgCoreContext.ts:pwndbg:82`
-- `src/native/pwndbg/PwndbgCoreContext.ts:providerId:146`
-- `src/native/pwndbg/PwndbgCoreContext.ts:recordedCrashStageOutput:276`
-- `src/process/ownedDebuggerSession.ts:OwnedInferiorIdentity:15`
-- `bridge/native/rea_lldb_tracer.py:rea_trace:914`
-- `bridge/native/rea_lldb_tracer.py:__lldb_init_module:913`
+- `src/objdump/ObjdumpCommand.ts:objdumpCommand:5`
+- `src/rizin/RizinCommand.ts:rizinCommand:57`
+- `src/rizin/RizinDebugSessionManager.ts:#maxSessions:184`
+- `src/rizin/RizinDebugSessionManager.ts:RizinDebugSessionManager:176`
+- `src/rizin/RizinDebugSessionManager.ts:start:151`
+- `src/rizin/RizinDebugSessionManager.ts:isatty:37`
+- `src/rizin/RizinDebugSessionManager.ts:arguments_:442`
+- `src/rizin/RizinDebugSessionManager.ts:launched:459`
+- `src/rizin/RizinDebugSessionManager.ts:marker:165`
+- `src/rizin/RizinDebugSessionManager.ts:REA_RIZIN_COMMAND:201`
+- `src/composition/reverseEngineering.ts:createReverseEngineeringCommandPort:30`
+- `src/composition/reverseEngineering.ts:REA_OBJDUMP_COMMAND:36`
+- `src/composition/reverseEngineering.ts:objdumpCommand:11`
+- `src/composition/reverseEngineering.ts:rizinCommand:19`
+- `src/composition/binaryDiagnostics/binaryLayout.ts:createBinaryLayoutService:9`
+- `src/application/binaryDiagnostics/BinaryLayoutService.ts:BinaryLayoutService:25`
+- `src/composition/binaryDiagnostics/recordedCrash.ts:createRecordedCrashService:9`
+- `src/application/binaryDiagnostics/RecordedCrashService.ts:RecordedCrashService:18`
+- `src/application/reverse/ReverseEngineeringCommandPort.ts:ReverseEngineeringCommandPort:59`
+- `src/application/reverse/ReverseEngineeringService.ts:ReverseEngineeringService:262`
+- `src/ports/frida/FridaInstrumentationPort.ts:StartFridaSessionInput:39`
+- `src/ports/frida/FridaInstrumentationPort.ts:FridaScriptSource:50`
+- `src/ports/frida/FridaInstrumentationPort.ts:FridaScriptLoadCancelledError:89`
+- `src/ports/frida/FridaInstrumentationPort.ts:FridaSessionStatus:103`
+- `src/ports/frida/FridaInstrumentationPort.ts:FridaInstrumentationPort:119`
+- `src/frida/FridaInstrumentationManager.ts:FridaInstrumentationManager:147`
+- `src/frida/FridaInstrumentationManager.ts:deviceManagerLoader:143`
+- `src/server/debuggerToolBindings.ts:instrument_with_frida:269`
+- `src/gdb/GdbSessionManager.ts:GdbSessionManager:382`
+- `src/server/debuggerToolBindings.ts:start_gdb_session:155`
+- `src/rizin/RizinDebugSessionManager.ts:RizinDebugSessionManager:176`
+- `src/server/debuggerToolBindings.ts:start_rizin_debug_session:82`
+- `src/server/serviceToolBindings.ts:inspect_with_objdump:545`
+- `src/server/serviceToolBindings.ts:execute_rizin_command:550`
+- `src/server/createServer.ts:fridaInstrumentation:263`
+- `src/server/createServer.ts:fridaInstrumentation:263`
+- `src/server/createServer.ts:gdbSessions:258`
+- `src/server/createServer.ts:rizinDebugSessions:259`
+- `src/server/createServer.ts:fridaInstrumentation:263`
+- `src/server/createServer.ts:fridaInstrumentation:263`
+- `src/cli.ts:fridaInstrumentation:168`
+- `src/cli/fridaCommands.ts:registerFridaCommands:42`
+- `src/cli/fridaCommands.ts:provider:45`
+- `src/gdb/GdbSessionManager.ts:GdbSessionManager:382`
+- `src/cli/reverseEngineeringCommands.ts:manager:291`
+- `src/native/NativeMacOSProvider.ts:LldbCallTracer:49`
+- `src/native/LldbCallTracer.ts:LLDB_REQUIREMENT:94`
+- `src/native/LldbCallTracer.ts:BRIDGE:111`
+- `src/native/LldbCallTracer.ts:LldbCallTracer:239`
+- `src/native/LldbCallTracer.ts:command:1527`
+- `src/native/LldbCallTracer.ts:rea_trace:679`
+- `src/native/LldbCallTracer.ts:exited:670`
+- `src/native/LldbCallTracer.ts:quote:1003`
+- `src/native/LldbCallTracer.ts:partialNativeObservation:1095`
+- `src/native/LldbCallTracer.ts:lldbRuntimePaths:1189`
+- `src/native/pwntools/PwntoolsDecoder.ts:executablePath:344`
+- `src/native/pwntools/PwntoolsDecoder.ts:requestPath:437`
+- `src/native/pwntools/PwntoolsDecoder.ts:replyPath:439`
+- `src/native/pwntools/PwntoolsDecoder.ts:command:468`
+- `src/native/pwntools/PwntoolsLayoutProvider.ts:PwntoolsLayoutProvider:16`
+- `src/native/pwndbg/PwndbgCoreContext.ts:OPERATION:49`
+- `src/native/pwndbg/PwndbgCoreContext.ts:inspectPwndbgCore:107`
+- `src/native/pwndbg/PwndbgCoreContext.ts:pwndbg:133`
+- `src/native/pwndbg/PwndbgCoreContext.ts:providerId:184`
+- `src/native/pwndbg/PwndbgCoreContext.ts:recordedCrashStageOutput:403`
+- `src/process/ownedDebuggerSession.ts:OwnedInferiorIdentity:248`
+- `bridge/native/rea_lldb_tracer.py:rea_trace:3`
+- `bridge/native/rea_lldb_tracer.py:__lldb_init_module:975`
 - `bridge/pwntools/layout.py:resource_exit:10`
-- `bridge/pwntools/decoder_runtime.py:main:26`
-- `bridge/pwntools/decoder_runtime.py:descriptor:36`
+- `bridge/pwntools/decoder_runtime.py:main:24`
+- `bridge/pwntools/decoder_runtime.py:descriptor:39`
 - `bridge/pwntools/layout_impl.py:PROFILE:15`
 - `bridge/pwndbg/launch_impl.py:runtime_path:7`
 - `bridge/pwndbg/launch_impl.py:launch:18`
 - `bridge/pwndbg/core_context.py:gdb:6`
-- `bridge/pwndbg/core_context.py:inspect:17`
+- `bridge/pwndbg/core_context.py:inspect:16`
 - `bridge/pwntools/recorded_crash_impl.py:inspect_core:37`
 - `package.json:verify:221`
 

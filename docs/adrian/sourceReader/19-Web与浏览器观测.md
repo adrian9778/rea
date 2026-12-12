@@ -4,7 +4,7 @@
 >
 > 边界澄清：本篇**不**讲工具契约与注册（见 [09](09-Server层-MCP适配器.md)）、**不**讲 Evidence 与 authority 的定义本身（见 [06](06-域层-Evidence与错误代数.md)）、**不**讲 worker 子进程所有权（见 [11](11-Composition层-生产装配根.md) / [13](13-Process层-子进程监督与所有权.md)）。
 
-实测环境：提交 `9541eb1f2`（`src/` 与该基线一致）、darwin、未运行任何 `rea` 子命令、未启动浏览器/Playwright/CDP/mitmproxy —— 本篇全部结论来自静态读取，**没有任何运行时实测**，涉及运行时行为的判断一律降级标注。
+实测环境：提交 `ba5e4b5ce040adcafa42dce0c127cc1ae8dd08be`（`rea-agents@7.0.0`，2026-12-12 复核）、darwin、未运行任何 `rea` 子命令、未启动浏览器/Playwright/CDP/mitmproxy —— 本篇全部结论来自静态读取，**没有任何运行时实测**，涉及运行时行为的判断一律降级标注。
 
 体量（`wc -l`，仅非测试 `.ts`）：`src/browser/` 121 文件 / 31,539 行；`src/javascript/` 20 / 6,137；`src/inspector/` 5 / 1,373；`src/electron/` 4 / 1,177；`bridge/mitmproxy/capture.py` 384 行。
 
@@ -139,7 +139,7 @@ session 之下是 `openPlaywrightScenarioBrowser`（`src/browser/PlaywrightScena
 |---|---|---|---|
 | discovery（HTTP 或浏览器 socket 的发现文档） | `CDP_DISCOVERY_RESPONSE_TIMEOUT_MS = 10_000`，固定 | 不可选 | `src/browser/CdpTargetSession.ts 函数：openCdpEndpoint 偏移：+13`（`timeoutMs ?? CDP_DISCOVERY_RESPONSE_TIMEOUT_MS`）；`Const：CDP_DISCOVERY_RESPONSE_TIMEOUT_MS` |
 | handshake | **discovery + 1000** | 派生，不可选 | 同文件 偏移 `+20`：`handshakeTimeoutMs: discoveryTimeoutMs + 1_000`，注释解释「多留 1 s 让卡住的 open 被标成 discovery 而不是 command_timeout_ms handshake」 |
-| command / source-join | `command_timeout_ms`，默认 `DEFAULT_CDP_COMMAND_TIMEOUT_MS = 20_000`，上限 `MAX_BROWSER_DEADLINE_MS = 2_147_483_647` | 仅 `COMMAND_TIMEOUT_OPERATIONS` 9 个操作 | `openCdpEndpoint 偏移：+48`：发现成功后 `connection.selectCommandTimeout(commandTimeoutMs ?? DEFAULT_CDP_COMMAND_TIMEOUT_MS)`；`src/browser/CdpConnection.ts 函数：selectCommandTimeout 偏移：+0` |
+| command / source-join | `command_timeout_ms`，默认 `Const：DEFAULT_CDP_COMMAND_TIMEOUT_MS = 20_000`，上限 `Const：MAX_NODE_TIMER_DELAY_MS = 2_147_483_647`（`src/domain/analysisResourceLimits.ts`，注释「this is the only declaration of that bound」） | 仅 `src/domain/browserDeadline.ts Const：COMMAND_TIMEOUT_OPERATIONS` 9 个操作 | `src/browser/CdpTargetSession.ts 函数：openCdpEndpoint 偏移：+69~+70`（`const selectedTimeout = commandTimeoutMs ?? DEFAULT_CDP_COMMAND_TIMEOUT_MS`）+ `偏移：+84`（`acquired.connection.selectCommandTimeout(selectedTimeout)`，复用 socket 分支改经 `withOperation`）；`src/browser/CdpConnection.ts 函数：selectCommandTimeout 偏移：+1~+4`（注释「Apply the post-discovery command deadline to commands that have not started.」，cleanup 期直接忽略） |
 | cleanup grace | `CDP_CLEANUP_GRACE_MS = 5_000`，固定 | 不可选 | 文案侧 `Const：cdpCleanupGraceExpired`（`src/domain/browserDeadline.ts`）；实际清理用的是另一个 **1 s** 定时器：`src/browser/CdpTargetSession.ts 函数：cleanupCdpTargetCommands 偏移：+11`（`setTimeout(() => cleanup.abort(), 1_000)`） |
 
 [观察] 最后一条是本篇发现的**不一致候选**：domain 侧的恢复文案说清理宽限是 5 000 ms，而 `cleanupCdpTargetCommands` 里写的是硬编码 `1_000`；两者是否服务于同一段清理，本篇无法从这两个文件确定（列 P1，见问题清单）。
@@ -154,7 +154,7 @@ session 之下是 `openPlaywrightScenarioBrowser`（`src/browser/PlaywrightScena
 
 - `maxPayloadBytes` 默认取 `WEB_RUNTIME_LIMITS.protocolBytes`（偏移 `+15`），显式传入时校验「正安全整数且不大于 `MAX_WEBSOCKET_PAYLOAD_BYTES`」（偏移 `+20~+25`），并直接交给 ws 的 `maxPayload`（偏移 `+31`）。
 - `commandTimeoutMs` 默认同样是 20 s（偏移 `+16`）。
-- 超包的报错文案是字面事实：「CDP message exceeded the `N` byte protocol budget.」（`src/browser/CdpConnection.ts 函数：#transportError 偏移：+9`）。
+- 超包的报错文案是字面事实：「CDP message exceeded the `N` byte protocol budget.」（`src/browser/CdpConnection.ts 函数：transportError 偏移：+7`——payload_limit 分支用 `noRuntimeOverrideSentence` 包住该句）。
 
 发现层 `src/browser/CdpEndpoint.ts`：HTTP 发现要读**两个**文档 —— `Const：/json/version`（`函数：discoverCdpEndpoint 偏移：+6`）与 `/json/list`（偏移 `+11`）；文档注释「Per-response bounds for loopback CDP discovery documents. There is no runtime override.」 与 `readCdpJson` 的注释「Read one loopback CDP discovery document without redirects.」 共同说明**只读环回、不跟随重定向**。[未知] 「无重定向」具体由 `fetch` 选项还是手工判断实现，本篇未读到该函数体，未确认；`loopback` 是否等价于「拒绝非 127.0.0.1/::1 主机名」也未在 `CdpEndpoint.ts` 里读到显式主机名校验，列 P1。
 
@@ -188,11 +188,11 @@ bundle 分析走**另一套** worker：`src/browser/WebBundleAnalysisWorker.ts C
 
 三段，各有归属：
 
-1. **取 map（在线）**：`src/browser/WebSourceMapFetcher.ts 函数：fetchWebSourceMaps 偏移：+0`，默认 host `{ fetch: globalThis.fetch }`（偏移 `+4`），并有**独立的** fetch 超时与响应预算：`Const：SOURCE_MAP_RESPONSE_BYTES = 64 * 1024 * 1024`，`fetchTimeoutMs` 来自 `input.source_map_fetch_timeout_ms`（偏移 `+23~+29`）。它的失败语义很特别，注释原文（位于 `函数：fetchWebSourceMaps` 上方）：「Source maps are normally fetched as a small part of a larger inspection. ... hitting either produces an explicit `fetch_failed` item, **never truncated data**」，`type FailedSourceMapStatus = "fetch_failed" | "invalid" | "policy_filtered"`。策略过滤发生在 `fetchOne`里：`if (!approvedUrl(request.fetchUrl, input.allowed_origins))`—— **origin 白名单在取 map 时仍然生效**，且重定向要用 `fetchFollowingApprovedRedirects`。
+1. **取 map（在线）**：`src/browser/WebSourceMapFetcher.ts 函数：fetchWebSourceMaps 偏移：+0`，默认 host `{ fetch: globalThis.fetch }`（偏移 `+4`），预算全部来自 `src/domain/sourceMapLimits.ts 函数：selectedSourceMapLimits`（`Const：WEB_SOURCE_MAP_LIMITS`：`fetchBytes = 64 MiB`、`outputBytes = 32 MiB`、`mapBytes = 8 MiB`、`decodeTimeoutMs = 20_000`、`codecHeapMiB = 192` 等 9 个字段，逐项可被 `source_map_limits` 覆盖）；fetch 超时 `SOURCE_MAP_FETCH_TIMEOUT_MS = DEFAULT_SOURCE_MAP_FETCH_TIMEOUT_MS`（30 s），可用 `input.source_map_fetch_timeout_ms` 覆盖。它的失败语义很特别，注释原文（位于 `Const：SOURCE_MAP_FETCH_TIMEOUT_MS` 上方）：「Source maps are normally fetched as a small part of a larger inspection. Bound a stalled server to 30 seconds and bound raw map input retained for parsing to 64 MiB per inspection. Both limits apply at the network boundary; hitting either produces an explicit fetch_failed item, never truncated data.」超时的 item limitation 文案明确说「Response, representation and decoder budgets are independent source_map_limits fields.」失败状态集是 `type FailedSourceMapStatus = "fetch_failed" | "invalid" | "policy_filtered"`。策略过滤发生在 `fetchOne`里：`if (!approvedUrl(request.fetchUrl, input.allowed_origins))`—— **origin 白名单在取 map 时仍然生效**，且重定向要用 `fetchFollowingApprovedRedirects`。
 2. **解 map（离线/进程内）**：`src/javascript/sourceMaps/SourceMapDecoder.ts Class：SourceMapDecoder`（实现 `WebSourceMapPort`），预算文案在 `src/javascript/sourceMaps/SourceMapDecoder.ts 函数：#trace 偏移：+22`：「`<path>`: Source-map input exceeds the `N`-byte map or `M`-byte encoded request budget. ... Those budgets stay fixed.」（限额来自 `WEB_SOURCE_MAP_LIMITS.mapBytes` / `.outputBytes`），超时兜底 `input.decodeTimeoutMs ?? DEFAULT_WEB_SOURCE_MAP_DECODE_TIMEOUT_MS`。真正的解码被派给**子进程**：`SourceMapCodecProcess.ts` / `SourceMapCodecProtocol.ts`，进程身份串 `"source-map-decoder"`（`SourceMapDecoder.ts`）。
 3. **位置映射**：`src/javascript/sourceMaps/TraceSourceMap.ts 函数：traceSourceMap 偏移：+0` 做逐点 trace（消费解码后的 map），产物形态在 `DecodedSourceMap.ts` / `SourceMapFormat.ts`；把「URL + 行列」解析成本地文件与偏移的落点是 `src/browser/assets/WebSourceLocationArtifacts.ts`（端口 `LocalWebSourceLocationArtifacts`），装配见 `src/composition/webSourceLocations.ts`：`createWebSourceLocationService` 一次绑 `LocalWebSourceLocationArtifacts()` + `new SourceMapDecoder({ environment })`，`src/application/WebSourceLocationService.ts Class：WebSourceLocationService` 的 `函数：trace 偏移：+0` 把两者串起来。
 
-`Const：SOURCE_MAP_RESPONSE_BYTES` 还被复用作「已解析 source-map 身份」的表示预算（`WebSourceMapFetcher.ts` 的文案「Resolved source-map identities exceed the `64` MiB decoder representation budget」）与逐条累计判断。[观察] 同一个数字兼任三种预算（响应体、累计解析字节、身份表示），是本族「一个常量多处复用」的例子。
+旧的单一常量 `SOURCE_MAP_RESPONSE_BYTES` 已拆进 `source_map_limits` 的独立字段（schema 描述原文：`fetch_bytes` =「Aggregate fetched response bytes and, independently, retained resolved-identity bytes; each defaults to 67108864.」）。落点在 `WebSourceMapFetcher.ts`：已解析身份累计超 `limits.fetchBytes` → `函数：resolvedSourceLimitFailure`（文案「Resolved source-map identities exceed decoder representation admission.」，恢复字段 `fetch_bytes`）；展开后的证据超 `limits.outputBytes` → `函数：expandedOutputFailure`（文案「Expanded source-map evidence exceeds public representation admission.」，恢复字段 `output_bytes`）。另有两条固定预留：`Const：SOURCE_MAP_FAILURE_LIMITATION_RESERVE = 512` 与 `Const：SOURCE_MAP_COLLECTION_ENVELOPE_RESERVE = 1_024`。[观察] 「一个数字兼三预算」的老写法已被「一个字段计两条独立账、别的账各归各字段」取代——与超时文案里那句「independent source_map_limits fields」一致。
 
 ### 3.3 反编译/还原（外部引擎）
 
@@ -213,7 +213,7 @@ new MitmproxyCaptureAdapter(environment)
 
 堆来源在同函数偏移 `+4`：`const heap = runtimeCaptureDecoderHeap(environment, settings)`（`src/config/runtimeAnalysisSettings.ts`）。但**decoder 侧会优先复用 adapter 已解析的事实**：`src/browser/history/HistoricalCaptureDecoder.ts Class：HistoricalCaptureDecoder`，构造函数偏移 `+12`取 `sharedCaptureDecoderHeap(adapters)`，其注释原文：「Adapters that launch the Node decoder already carry its parsed heap. Reuse that fact. This environment is only the fallback when none do, or when those facts disagree.」——`sharedCaptureDecoderHeap` 本体在 `src/browser/history/HistoricalCaptureDecoder.ts 函数：sharedCaptureDecoderHeap 偏移：+0`。`NodeCaptureAdapter` 的对应注释（`src/browser/history/NodeCaptureAdapter.ts 函数：constructor 偏移：+0` 上方的构造入参注释）：「default heap, not ambient `process.env`. An invalid setting is refused. `heap` is an already parsed fact and is not read from `environment` again.」
 
-`src/browser/history/NodeCaptureAdapter.ts 函数：command 偏移：+0`（class `NodeCaptureAdapter` 上的方法）产出 `--max-old-space-size=<oldGenerationMiB>`（`偏移：+17`），并且对非 HAR 格式有**硬性要求**（`偏移：+5~+12`）：「`<format>` decoding requires an enforced decoder memory limit. Run REA with Node.js on this host.」`src/browser/history/CaptureRelease.ts Const：NODE_CAPTURE_HEAP_ENFORCED` 与 `函数：captureDecoderProcessMemoryLimitBytes`、`Const：NODE_CAPTURE_PROCESS_MEMORY_LIMIT_BYTES` 给出进程级第二道预算。四个格式 provider 身份（`Const：HAR_CAPTURE_PROVIDER_IDENTITY`、`MITMPROXY_CAPTURE_PROVIDER_IDENTITY`、`SAZ_CAPTURE_PROVIDER_IDENTITY`、`QLOG_CAPTURE_PROVIDER_IDENTITY`）都在 `CaptureRelease.ts`。
+`src/browser/history/NodeCaptureAdapter.ts 函数：command 偏移：+1~+3`（class `NodeCaptureAdapter` 上的方法）先用 `src/process/JavaScriptWorkerMemoryLimit.ts 函数：javaScriptWorkerMemoryLimitBytes` 算进程级第二道预算（注释原文「Node.js enforces each worker's V8 heap flags, so it receives no process limit (null) and its launch is unchanged. Bun ignores those flags; on Windows the owned Job Object then enforces the worker's heap budget plus Bun's runtime reserve.」），对非 HAR 格式有**硬性要求**（`偏移：+5~+12`）：「`<format>` decoding requires an enforced decoder memory limit. Run REA with Node.js on this host.」（判据是 `this.format !== "har" && !NODE_CAPTURE_HEAP_ENFORCED && memoryLimitBytes === null`，`Const：NODE_CAPTURE_HEAP_ENFORCED` 在 `src/browser/history/CaptureRelease.ts`，取值 `javaScriptRuntime(process.versions).id === "node"`）。返回的 argv 为 `--max-old-space-size=<oldGenerationMiB>`（`偏移：+17`）、`--max-semi-space-size=<CAPTURE_DECODER_SEMI_SPACE_MIB>`（`偏移：+18`）、`--v8-pool-size=1`、`--single-threaded`；heap 事实本身来自 `src/config/captureDecoderHeap.ts`（`Const：DEFAULT_CAPTURE_DECODER_HEAP` / `函数：resolveCaptureDecoderHeap`）。四个格式 provider 身份（`Const：HAR_CAPTURE_PROVIDER_IDENTITY`、`MITMPROXY_CAPTURE_PROVIDER_IDENTITY`、`SAZ_CAPTURE_PROVIDER_IDENTITY`、`QLOG_CAPTURE_PROVIDER_IDENTITY`）都在 `src/browser/history/CaptureProviderIdentities.ts`。
 
 三个 Node 侧纯解码函数：`decodeHarCapture`（`HarCapture.ts`）、`decodeSazCapture`（`SazCapture.ts`，**async**）、`decodeQlogCapture`（`QlogCapture.ts`）。SAZ 相关还有 `SazHttp.ts` / `SazMetadata.ts` / `SazProjection.ts`；qlog 用到 protobuf：`history/protobuf/` 由 `ProtobufCapture.ts` 的 `decodeCaptureProtobuf` / `prepareCaptureProtobuf` 暴露（由 `HistoricalCaptureDecoder.ts` 头部 import）。
 
@@ -238,12 +238,12 @@ new MitmproxyCaptureAdapter(environment)
 回复：reply_path 上的一个 JSON 对象，两种形态：
       {"ok":true,"value":decode(...)} 或 failure_reply(error)
       序列化约束：ensure_ascii=True, allow_nan=False, separators=(",",":"), 编码为 ASCII
-      字节预算：OUTPUT_BYTES = 96 * 1024 * 1024（`bridge/mitmproxy/capture.py Const：OUTPUT_BYTES`），超出即替换成
-      {"ok":false,"reason":"limit","message":"Native reply exceeds the complete-evidence output budget.","pointer":""}
+      字节预算：来自请求 budgets.outputBytes（TS 侧默认 `WEB_NETWORK_CAPTURE_LIMITS.outputBytes = 96 MiB`，`src/domain/webNetworkCapture.ts`），进程内 `file_limit = _clamp_resource_limit(RLIMIT_FSIZE, output_bytes)`（`bridge/mitmproxy/capture.py 函数：running 偏移：+13~+14`），超出即替换成
+      file_limit < output_bytes ? _file_limit_reply(file_limit)（提示 inherited RLIMIT_FSIZE 上限与 narrowing） : {"ok":false,"reason":"limit","message":"Native reply exceeds the complete-evidence output budget.","pointer":""}
       finally 必做：ctx.master.shutdown()
 ```
 
-资源限制在 `bridge/mitmproxy/capture.py 函数：running 偏移：+0` 里一次性设四条 `setrlimit`：`RLIMIT_AS = 768 MiB`、`RLIMIT_CPU = 30`、`RLIMIT_FSIZE = OUTPUT_BYTES`、`RLIMIT_CORE = 0`。因此 `MemoryError` 的回复文案是「Native decoder exhausted its 768 MiB address-space budget.」（`bridge/mitmproxy/capture.py 函数：failure_reply 偏移：+6~+7`）。[观察] `768` 这个数字在 Python 里以字面量出现两次（`setrlimit` 与文案），没有共享常量 —— 改预算要动两处（P2）。
+资源限制在 `bridge/mitmproxy/capture.py 函数：running 偏移：+2~+7` 里设四条上限：`Const：ADDRESS_BUDGET = 768 * 1024 * 1024`（:350，`RLIMIT_AS` 经 `_clamp_resource_limit` 收到继承值）、`Const：CPU_BUDGET = 30`（:351，`RLIMIT_CPU`）、`RLIMIT_FSIZE = budgets.outputBytes`（TS 侧请求带来的 96 MiB 默认，`file_limit` 同样只降不升）、`RLIMIT_CORE = 0`（注释「Zero never raises the inherited hard core limit, and it stops descendants from raising it.」）。因此 `MemoryError` 的回复文案是「Native decoder exhausted its 768 MiB address-space budget.」（`bridge/mitmproxy/capture.py 函数：failure_reply 偏移：+7~+8`）。[观察] `768` 这个数字在 Python 里以字面量出现两次（`Const：ADDRESS_BUDGET` 与 failure 文案），没有共享常量 —— 改预算要动两处（P2）。
 
 版本门槛在 `bridge/mitmproxy/capture.py 函数：decode 偏移：+0`第一行：`if version.VERSION != PROFILE` → `CaptureFailure("unsupported", "Expected mitmproxy 12.2.3; observed <实际版本>.")`，`Const：PROFILE = "12.2.3"`（`bridge/mitmproxy/capture.py`）。这与 TS 侧 `MITMDUMP_REQUIREMENT` 里的「12.2.3」是两个独立副本（P2）。
 
@@ -253,7 +253,7 @@ new MitmproxyCaptureAdapter(environment)
 
 | 操作/组件 | 是否让目标**执行代码** | 证据 |
 |---|---|---|
-| `listTargets` / `compareCaptures` / `compareScreenshots` | 否（纯本地或纯发现） | `compareCaptures` 与 `compareScreenshots` 的 `withTargetSession` **一次都不出现**（`src/browser/CdpBrowserProvider.ts 函数：compareCaptures 偏移：+0~+10`、`函数：compareScreenshots 偏移：+0~+10` 直接调 domain 纯函数） |
+| `listTargets` / `compareCaptures` / `compareScreenshots` | 否（纯本地或纯发现） | 两个比较入口早已不在 CdpBrowserProvider：capture 比较走 `src/application/BrowserObservationService.ts 函数：compareParsedWebCaptureEvidence 偏移：+0`（→ `函数：compareResolvedWebCaptures` → `src/application/browserCaptureComparisonSources.ts 函数：resolveBrowserCaptureComparison 偏移：+0`），screenshot 比较走同文件 `函数：compareWebScreenshotEvidence 偏移：+0`（→ `src/domain/pngVisualDiff.ts 函数：comparePngScreenshots 偏移：+0`）——整条链 `withTargetSession` **一次都不出现**（provider 侧 `withTargetSession` 只被 `#observeSession`/`#discoverWebMcpTools`/`#captureScreenshot`/`#capture` 调用，`src/browser/CdpBrowserProvider.ts`:380/:410/:440/:461）；CLI 侧注册在 `src/cli/browserAdvancedCommands.ts 函数：registerCaptureDiff 偏移：+0` 与 `函数：registerScreenshotDiff 偏移：+0` |
 | CDP `inspectPage` / `observeSession` / `captureScreenshot` / `discoverWebMcpTools` | **是，但机制不同** | 类注释自称 passive（`src/browser/CdpBrowserProvider.ts` 的类注释），但 `CLEANUP_DOMAINS` 含 `Runtime`、`Debugger`，意味着会话期间会启用 `Runtime.enable`（收到 `executionContextCreated` 等事件即目标侧活动）；`WebMCP` 域**不是标准 CDP 域**，发现工具需要向目标询问能力。[未知] `CdpWebMcpDiscovery.ts` 是否调用 `Runtime.evaluate`/`Runtime.callFunctionOn`，本篇未逐行读（P1，必须先证实再写「只读」） |
 | `analyzeBundle` | 否（不在目标里跑） | 走 `IsolatedWebBundleAnalyzer` → `WebBundleAnalysisWorker` 子进程，与目标连接无关（`src/browser/CdpBrowserProvider.ts 函数：analyzeBundle 偏移：+0`，收尾 `finally { this.#bundleAnalyzer.releaseReservation(); }`） |
 | Playwright scenario（`capture_browser_scenario`） | **是，最强** | `performPlaywrightScenarioAction`（点击/输入/导航）+ `PlaywrightScenarioEvents`（console/page 事件）+ `PlaywrightScenarioRequest.ts`（请求级）；浏览器由 REA 亲启（`launchPersistentContext`）或 `connectOverCDP` 附着 |
@@ -281,7 +281,7 @@ authority 对应关系（关键，别从名字推断）：
 | 可选观测端口加载失败 | 不抛；`err({ providerId, reason })` 与其它成功端口同时保留 | 观察 | `src/composition/optionalObservationProviders.ts 函数：loadPort 偏移：+4`（11 篇 §2.3） |
 | 端点不可连 / 发现超时 | `BrowserObservationError(operation, ...)` 或 deadline 文案 `deadlineExpired` | 观察 | `withCdpDiscoveryDeadline`（`CdpEndpoint.ts`）+ `cdpCommandDeadlineRecovery`（`browserDeadline.ts`） |
 | `command_timeout_ms` 给了非 9 个可选操作之一 | 数值仍生效（同 20 s/自定义值），但**不 advertise** 该旋钮；恢复文案变成「This release has no runtime override.」 | 观察 | `Const：COMMAND_TIMEOUT_OPERATIONS`、`cdpCommandDeadlineRecovery 偏移：+8~+11` |
-| `Target.attachToTarget` 返回里没有非空 `sessionId` | `BrowserObservationError(operation, "protocol_error")` | 观察 | `src/browser/CdpTargetSession.ts 函数：attachedSessionId 偏移：+0` |
+| `Target.attachToTarget` 返回里没有非空 `sessionId` | `BrowserObservationError(operation, "protocol_error")` | 观察 | `attachCdpTargetSession`（`src/browser/CdpTargetSession.ts 函数：attachCdpTargetSession 偏移：+8~+12`，`return { connection, sessionId }` 原样带出）+ 会话侧匹配：`src/browser/CdpConnection.ts 函数：#receiveResponse 偏移：+3~+8`（`detachedSessionError`：browser 级 `-32001 "Session with given id not found."` 回复可省 `sessionId`）与 `偏移：+13~+18`（sessionId 不匹配 → `#failPending("protocol_error")`） |
 | 命令成功但信号已 abort | 改写为 `AnalysisCancelledError`，有 `partialObservation` 回调的操作才带部分观测 | 观察 | `withTargetSession 偏移：+97` |
 | 清理失败（关 socket / disable 域） | 一律升级为 `ProviderCleanupError`（provider id 字符串**硬编码 `"rea-cdp-browser"`**）并 `bindCdpTransportCleanup`；无 typed 错误时抛 `AggregateError` | 观察 | `withTargetSession 偏移：+86`、`函数：failCdpOpenAfterCleanup 偏移：+0`（`CdpTargetSession.ts`）与 `combineOpenFailure` |
 | 单条 CDP 消息超 payload 预算 | 文案含 `byte protocol budget`，会话被终止 | 观察 | `CdpConnection.ts` |
@@ -335,121 +335,122 @@ authority 对应关系（关键，别从名字推断）：
 
 ## 10 源码索引
 
-以下行号均为 `grep -n` 实测（提交 `9541eb1f2`）。
+以下行号均为 `grep -n` 实测（提交 `ba5e4b5ce0`，2026-12-12 复核）。
 
-- `src/browser/CdpBrowserProvider.ts:CdpBrowserProvider:98`
-- `src/browser/CdpBrowserProvider.ts:CLEANUP_DOMAINS:89`
-- `src/browser/CdpBrowserProvider.ts:withTargetSession:388`
-- `src/browser/CdpConnection.ts:CdpConnection:44`
-- `src/browser/CdpConnection.ts:connect:80`
-- `src/browser/CdpConnection.ts:selectCommandTimeout:174`
-- `src/browser/CdpEndpoint.ts:CdpWebSocketEndpoint:96`
-- `src/browser/CdpEndpoint.ts:discoverCdpEndpoint:124`
-- `src/browser/CdpEndpoint.ts:withCdpDiscoveryDeadline:178`
-- `src/browser/CdpEndpoint.ts:discoverCdpBrowserSocket:233`
-- `src/browser/CdpEndpoint.ts:cdpTargetWebSocket:337`
-- `src/browser/CdpEndpoint.ts:parseCdpEndpointValue:365`
-- `src/browser/CdpEndpoint.ts:readCdpJson:458`
-- `src/browser/CdpTargetSession.ts:openCdpEndpoint:44`
-- `src/browser/CdpTargetSession.ts:openCdpTargetSession:113`
-- `src/browser/CdpTargetSession.ts:attachCdpTargetSession:151`
-- `src/browser/CdpTargetSession.ts:failCdpOpenAfterCleanup:174`
-- `src/browser/CdpTargetSession.ts:closeCdpTargetSession:206`
-- `src/browser/CdpTargetSession.ts:cleanupCdpTargetCommands:222`
-- `src/browser/CdpTargetSession.ts:attachedSessionId:270`
-- `src/browser/CdpAuthorizedTarget.ts:authorizeCdpTarget:7`
-- `src/browser/CdpObservationSession.ts:observeCdpSession:60`
-- `src/browser/CdpWebMcpDiscovery.ts:discoverWebMcp:48`
+- `src/browser/CdpBrowserProvider.ts:CdpBrowserProvider:99`
+- `src/browser/CdpBrowserProvider.ts:CLEANUP_DOMAINS:90`
+- `src/browser/CdpBrowserProvider.ts:withTargetSession:484`
+- `src/browser/CdpConnection.ts:CdpConnection:531`
+- `src/browser/CdpConnection.ts:connect:563`
+- `src/browser/CdpConnection.ts:selectCommandTimeout:661`
+- `src/browser/CdpEndpoint.ts:CdpWebSocketEndpoint:82`
+- `src/browser/CdpEndpoint.ts:discoverCdpEndpoint:111`
+- `src/browser/CdpEndpoint.ts:withCdpDiscoveryDeadline:173`
+- `src/browser/CdpEndpoint.ts:discoverCdpBrowserSocket:228`
+- `src/browser/CdpEndpoint.ts:cdpTargetWebSocket:344`
+- `src/browser/CdpEndpoint.ts:parseCdpEndpointValue:372`
+- `src/browser/CdpEndpoint.ts:readCdpJson:465`
+- `src/browser/CdpTargetSession.ts:openCdpEndpoint:159`
+- `src/browser/CdpTargetSession.ts:openCdpTargetSession:272`
+- `src/browser/CdpTargetSession.ts:attachCdpTargetSession:310`
+- `src/browser/CdpTargetSession.ts:failCdpOpenAfterCleanup:333`
+- `src/browser/CdpTargetSession.ts:closeCdpTargetSession:370`
+- `src/browser/CdpTargetSession.ts:cleanupCdpTargetCommands:393`
+- `src/browser/CdpTargetSession.ts:attachCdpTargetSession:310`
+- `src/browser/CdpAuthorizedTarget.ts:authorizeCdpTarget:8`
+- `src/browser/CdpObservationSession.ts:observeCdpSession:74`
+- `src/browser/CdpWebMcpDiscovery.ts:discoverWebMcp:61`
 - `src/browser/CdpScreenshot.ts:captureCdpScreenshot:43`
-- `src/browser/CdpPageCapture.ts:capturePage:77`
-- `src/browser/CdpElectronProvider.ts:CdpElectronProvider:51`
-- `src/browser/CdpElectronProvider.ts:withAdmission:407`
-- `src/browser/CdpElectronProvider.ts:authorizeTarget:433`
-- `src/browser/PlaywrightBrowserScenarioProvider.ts:PlaywrightBrowserScenarioProvider:401`
-- `src/browser/PlaywrightScenarioSession.ts:PlaywrightScenarioSession:78`
-- `src/browser/PlaywrightScenarioSession.ts:open:144`
-- `src/browser/PlaywrightScenarioBrowser.ts:ScenarioBrowserLauncher:666`
-- `src/browser/PlaywrightScenarioBrowser.ts:openAttachedScenarioBrowser:681`
-- `src/browser/PlaywrightScenarioBrowser.ts:openPlaywrightScenarioBrowser:816`
-- `src/browser/PlaywrightScenarioBrowser.ts:launchPersistentContext:847`
-- `src/browser/PlaywrightScenarioActions.ts:performPlaywrightScenarioAction:45`
-- `src/browser/PlaywrightExecutionBoundary.ts:PLAYWRIGHT_CLEANUP_CONFIRMATION_TIMEOUT_MS:9`
-- `src/browser/PlaywrightExecutionBoundary.ts:withPlaywrightExecutionBoundary:11`
-- `src/browser/providerIdentities.ts:CDP_BROWSER_PROVIDER_IDENTITY:4`
-- `src/browser/providerIdentities.ts:PLAYWRIGHT_BROWSER_SCENARIO_PROVIDER_IDENTITY:11`
-- `src/browser/providerIdentities.ts:CDP_ELECTRON_PROVIDER_IDENTITY:19`
-- `src/browser/providerIdentities.ts:PLAYWRIGHT_ELECTRON_ACTIVE_PROVIDER_IDENTITY:26`
-- `src/browser/WebSourceMapFetcher.ts:SOURCE_MAP_RESPONSE_BYTES:75`
-- `src/browser/WebSourceMapFetcher.ts:fetchWebSourceMaps:102`
-- `src/browser/WebSourceMapFetcher.ts:fetchOne:315`
-- `src/browser/WebBundleAnalysisWorker.ts:WebBundleAnalysisWorker:120`
-- `src/browser/execution/CdpWebRuntimeProvider.ts:CdpWebRuntimeProvider:37`
-- `src/browser/history/HistoricalCaptureDecoder.ts:HistoricalCaptureDecoder:61`
-- `src/browser/history/HistoricalCaptureDecoder.ts:sharedCaptureDecoderHeap:459`
+- `src/browser/CdpPageCapture.ts:capturePage:93`
+- `src/browser/CdpElectronProvider.ts:CdpElectronProvider:55`
+- `src/browser/CdpElectronProvider.ts:withAdmission:126`
+- `src/browser/CdpElectronProvider.ts:authorizeTarget:385`
+- `src/browser/PlaywrightBrowserScenarioProvider.ts:PlaywrightBrowserScenarioProvider:398`
+- `src/browser/PlaywrightScenarioSession.ts:PlaywrightScenarioSession:79`
+- `src/browser/PlaywrightScenarioSession.ts:open:159`
+- `src/browser/PlaywrightScenarioBrowser.ts:ScenarioBrowserLauncher:765`
+- `src/browser/PlaywrightScenarioBrowser.ts:openAttachedScenarioBrowser:783`
+- `src/browser/PlaywrightScenarioBrowser.ts:openPlaywrightScenarioBrowser:982`
+- `src/browser/PlaywrightScenarioBrowser.ts:launchPersistentContext:767`
+- `src/browser/PlaywrightScenarioActions.ts:performPlaywrightScenarioAction:69`
+- `src/browser/PlaywrightExecutionBoundary.ts:PLAYWRIGHT_CLEANUP_CONFIRMATION_TIMEOUT_MS:13`
+- `src/browser/PlaywrightExecutionBoundary.ts:withPlaywrightExecutionBoundary:15`
+- `src/domain/comparisonEvidenceIdentity.ts:CDP_BROWSER_PROVIDER_IDENTITY:10`
+- `src/browser/providerIdentities.ts:PLAYWRIGHT_BROWSER_SCENARIO_PROVIDER_IDENTITY:4`
+- `src/browser/providerIdentities.ts:CDP_ELECTRON_PROVIDER_IDENTITY:12`
+- `src/browser/providerIdentities.ts:PLAYWRIGHT_ELECTRON_ACTIVE_PROVIDER_IDENTITY:19`
+- `src/domain/sourceMapLimits.ts:WEB_SOURCE_MAP_LIMITS:9`
+- `src/browser/WebSourceMapFetcher.ts:SOURCE_MAP_FETCH_TIMEOUT_MS:90`
+- `src/browser/WebSourceMapFetcher.ts:fetchWebSourceMaps:121`
+- `src/browser/WebSourceMapFetcher.ts:fetchOne:820`
+- `src/browser/WebBundleAnalysisWorker.ts:WebBundleAnalysisWorker:188`
+- `src/browser/execution/CdpWebRuntimeProvider.ts:CdpWebRuntimeProvider:34`
+- `src/browser/history/HistoricalCaptureDecoder.ts:HistoricalCaptureDecoder:104`
+- `src/browser/history/HistoricalCaptureDecoder.ts:sharedCaptureDecoderHeap:605`
 - `src/browser/history/NodeCaptureAdapter.ts:NodeCaptureAdapter:19`
 - `src/browser/history/NodeCaptureAdapter.ts:command:54`
-- `src/browser/history/NodeCaptureProcess.ts:reply_path:9`
-- `src/browser/history/MitmproxyCaptureAdapter.ts:MITMDUMP_REQUIREMENT:9`
-- `src/browser/history/MitmproxyCaptureAdapter.ts:MitmproxyCaptureAdapter:13`
-- `src/browser/history/MitmproxyCaptureAdapter.ts:command:17`
-- `src/browser/history/MitmproxyCaptureAdapter.ts:capture.py:57`
-- `src/browser/history/CaptureRelease.ts:HAR_CAPTURE_PROVIDER_IDENTITY:9`
-- `src/browser/history/CaptureRelease.ts:NODE_CAPTURE_HEAP_ENFORCED:32`
-- `src/browser/history/HarCapture.ts:decodeHarCapture:30`
-- `src/browser/history/SazCapture.ts:decodeSazCapture:17`
+- `src/browser/history/NodeCaptureProcess.ts:reply_path:11`
+- `src/browser/history/MitmproxyCaptureAdapter.ts:MITMDUMP_REQUIREMENT:12`
+- `src/browser/history/MitmproxyCaptureAdapter.ts:MitmproxyCaptureAdapter:20`
+- `src/browser/history/MitmproxyCaptureAdapter.ts:command:52`
+- `src/browser/history/MitmproxyCaptureAdapter.ts:MITMDUMP_REQUIREMENT:57`（capture.py 路径在 `:87` 的 `fileURLToPath(new URL("../../../bridge/mitmproxy/capture.py", import.meta.url))`）
+- `src/browser/history/CaptureProviderIdentities.ts:HAR_CAPTURE_PROVIDER_IDENTITY:6`
+- `src/browser/history/CaptureRelease.ts:NODE_CAPTURE_HEAP_ENFORCED:4`
+- `src/browser/history/HarCapture.ts:decodeHarCapture:34`
+- `src/browser/history/SazCapture.ts:decodeSazCapture:35`
 - `src/browser/history/QlogCapture.ts:decodeQlogCapture:28`
-- `src/inspector/V8InspectorProvider.ts:INSPECTOR_MAX_PAYLOAD_BYTES:134`
-- `src/inspector/V8InspectorProvider.ts:V8InspectorProvider:170`
-- `src/inspector/V8InspectorProvider.ts:listTargets:195`
-- `src/inspector/V8InspectorProvider.ts:observe:325`
-- `src/inspector/V8InspectorProvider.ts:observe:338`
-- `src/inspector/V8InspectorProvider.ts:INSPECTOR_MAX_PAYLOAD_BYTES:382`
-- `src/inspector/V8InspectorEndpoint.ts:versionSchema:13`
+- `src/inspector/V8InspectorProvider.ts:INSPECTOR_MAX_PAYLOAD_BYTES:154`
+- `src/inspector/V8InspectorProvider.ts:V8InspectorProvider:193`
+- `src/inspector/V8InspectorProvider.ts:listTargets:218`
+- `src/inspector/V8InspectorProvider.ts:observe:351`
+- `src/inspector/V8InspectorProvider.ts:observe:351`
+- `src/inspector/V8InspectorProvider.ts:INSPECTOR_MAX_PAYLOAD_BYTES:154`
+- `src/inspector/V8InspectorEndpoint.ts:versionSchema:12`
 - `src/inspector/V8InspectorEndpoint.ts:discoverV8Inspector:36`
-- `src/inspector/JavaScriptRuntimeScope.ts:throwIfRuntimeObservationCancelled:27`
-- `src/inspector/JavaScriptRuntimeScope.ts:authorizeRuntimeLocation:52`
-- `src/inspector/JavaScriptRuntimeScope.ts:projectReportedRuntimeUrl:77`
-- `src/inspector/JavaScriptRuntimeScope.ts:authorizeRuntimeTargetLocation:109`
-- `src/inspector/V8InspectorCaptureProjection.ts:runtime_kind_authority:181`
-- `src/javascript/analysis/JavaScriptAnalysisWorkerProtocol.ts:JAVASCRIPT_ANALYSIS_WORKER_DEFAULTS:13`
-- `src/javascript/analysis/JavaScriptAnalysisWorkerProtocol.ts:javaScriptWorkerMessageSchema:51`
-- `src/javascript/analysis/JavaScriptAnalysisWorkerServer.ts:serveJavaScriptAnalysisWorker:67`
-- `src/javascript/analysis/JavaScriptAnalysisTransfer.ts:JAVASCRIPT_ANALYSIS_TRANSFER_RECORD_BYTES:28`
-- `src/javascript/analysis/JavaScriptAnalysisTransfer.ts:writeJavaScriptAnalysisTransfer:191`
-- `src/javascript/sourceMaps/SourceMapDecoder.ts:SourceMapDecoder:35`
-- `src/javascript/sourceMaps/TraceSourceMap.ts:traceSourceMap:29`
-- `src/application/WebSourceLocationService.ts:WebSourceLocationService:70`
-- `src/application/WebSourceLocationService.ts:trace:87`
-- `src/domain/browserDeadline.ts:MAX_BROWSER_DEADLINE_MS:6`
-- `src/domain/browserDeadline.ts:DEFAULT_CDP_COMMAND_TIMEOUT_MS:12`
-- `src/domain/browserDeadline.ts:CDP_DISCOVERY_RESPONSE_TIMEOUT_MS:15`
-- `src/domain/browserDeadline.ts:CDP_CLEANUP_GRACE_MS:18`
-- `src/domain/browserDeadline.ts:webRuntimeCommandTimeoutSchema:60`
-- `src/domain/browserDeadline.ts:CdpCommandDeadlinePhase:64`
-- `src/domain/browserDeadline.ts:COMMAND_TIMEOUT_OPERATIONS:70`
-- `src/domain/browserDeadline.ts:cdpCommandDeadlineRecovery:109`
-- `src/domain/browserDeadline.ts:cdpCleanupGraceExpired:129`
+- `src/inspector/JavaScriptRuntimeScope.ts:throwIfRuntimeObservationCancelled:32`
+- `src/inspector/JavaScriptRuntimeScope.ts:authorizeRuntimeLocation:56`
+- `src/inspector/JavaScriptRuntimeScope.ts:projectReportedRuntimeUrl:83`
+- `src/inspector/JavaScriptRuntimeScope.ts:authorizeRuntimeTargetLocation:115`
+- `src/inspector/V8InspectorCaptureProjection.ts:runtime_kind_authority:178`
+- `src/javascript/analysis/JavaScriptAnalysisWorkerProtocol.ts:JAVASCRIPT_ANALYSIS_WORKER_DEFAULTS:15`
+- `src/javascript/analysis/JavaScriptAnalysisWorkerProtocol.ts:javaScriptWorkerMessageSchema:58`
+- `src/javascript/analysis/JavaScriptAnalysisWorkerServer.ts:serveJavaScriptAnalysisWorker:230`
+- `src/javascript/analysis/JavaScriptAnalysisTransfer.ts:JAVASCRIPT_ANALYSIS_TRANSFER_RECORD_BYTES:13`
+- `src/javascript/analysis/JavaScriptAnalysisTransfer.ts:writeJavaScriptAnalysisTransfer:193`
+- `src/javascript/sourceMaps/SourceMapDecoder.ts:SourceMapDecoder:39`
+- `src/javascript/sourceMaps/TraceSourceMap.ts:traceSourceMap:35`
+- `src/application/WebSourceLocationService.ts:WebSourceLocationService:76`
+- `src/application/WebSourceLocationService.ts:trace:93`
+- `src/domain/analysisResourceLimits.ts:MAX_NODE_TIMER_DELAY_MS:122`
+- `src/domain/browserDeadline.ts:DEFAULT_CDP_COMMAND_TIMEOUT_MS:14`
+- `src/domain/browserDeadline.ts:CDP_DISCOVERY_RESPONSE_TIMEOUT_MS:17`
+- `src/domain/browserDeadline.ts:CDP_CLEANUP_GRACE_MS:20`
+- `src/domain/browserDeadline.ts:webRuntimeCommandTimeoutSchema:63`
+- `src/domain/browserDeadline.ts:CdpCommandDeadlinePhase:72`
+- `src/domain/browserDeadline.ts:COMMAND_TIMEOUT_OPERATIONS:95`
+- `src/domain/browserDeadline.ts:cdpCommandDeadlineRecovery:134`
+- `src/domain/browserDeadline.ts:cdpCleanupGraceExpired:200`
 - `src/domain/javascript/javascriptRuntimeReconciliationActive.ts:controlled-replay:33`
-- `src/domain/javascript/javascriptRuntimeReconciliationCaptureParsing.ts:external-service:175`
-- `src/domain/javascript/javascriptRuntimeReconciliationParsing.ts:shipped-artifact:61`
-- `src/domain/javascript/javascriptApplicationGraph.ts:passive-cdp-runtime:239`
-- `src/domain/electron/electronFuses.ts:inspector-hint:63`
+- `src/domain/javascript/javascriptRuntimeReconciliationCaptureParsing.ts:authority:140`（`authority: "external-service"` 共 3 处：`:140`、`:186`、`:231`）
+- `src/domain/javascript/javascriptRuntimeReconciliationParsing.ts:authority:52`（`authority: "shipped-artifact"`）
+- `src/domain/javascript/javascriptApplicationGraph.ts:includes:198`（`!["passive-cdp-runtime", "controlled-replay"].includes(...)`）
+- `src/domain/electron/electronFuses.ts:OTHER_MEANS_LIMITATION:62`（声明行；文案体在 `:63`）（旧 6.8.0 slug「inspector-hint」已不存在；现行是 `OTHER_MEANS_LIMITATION` 文案「Fuse state does not prove the application enables Inspector through other means…」）
 - `src/composition/webNetworkCaptures.ts:createWebNetworkCaptureService:9`
-- `src/composition/browserObservation.ts:createBrowserObservationProvider:5`
+- `src/composition/browserObservation.ts:createBrowserObservationProvider:12`
 - `src/composition/electronObservation.ts:createElectronObservationProvider:7`
-- `src/composition/javascriptRuntimeObservation.ts:createJavaScriptRuntimeObservationProvider:7`
+- `src/composition/javascriptRuntimeObservation.ts:createJavaScriptRuntimeObservationProvider:12`
 - `src/composition/webSourceLocations.ts:createWebSourceLocationService:6`
-- `bridge/mitmproxy/capture.py:CaptureFailure:25`
-- `bridge/mitmproxy/capture.py:pointer:31`
-- `bridge/mitmproxy/capture.py:BoundedReader:35`
-- `bridge/mitmproxy/capture.py:authority_start:55`
-- `bridge/mitmproxy/capture.py:without_userinfo:170`
-- `bridge/mitmproxy/capture.py:project_record:207`
-- `bridge/mitmproxy/capture.py:decode:325`
-- `bridge/mitmproxy/capture.py:failure_reply:349`
-- `bridge/mitmproxy/capture.py:OfflineCapture:358`
-- `bridge/mitmproxy/capture.py:running:362`
-- `package.json:playwright-core:371`
+- `bridge/mitmproxy/capture.py:CaptureFailure:26`
+- `bridge/mitmproxy/capture.py:pointer:32`
+- `bridge/mitmproxy/capture.py:BoundedReader:36`
+- `bridge/mitmproxy/capture.py:authority_start:56`
+- `bridge/mitmproxy/capture.py:without_userinfo:171`
+- `bridge/mitmproxy/capture.py:project_record:208`
+- `bridge/mitmproxy/capture.py:decode:326`
+- `bridge/mitmproxy/capture.py:failure_reply:355`
+- `bridge/mitmproxy/capture.py:OfflineCapture:441`
+- `bridge/mitmproxy/capture.py:running:445`
+- `package.json:playwright-core:423`（`"playwright-core": "1.65.1"`）
 
 ## 相关篇
 

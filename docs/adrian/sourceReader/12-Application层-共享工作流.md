@@ -4,7 +4,7 @@
 >
 > 边界澄清：本篇按**主题簇**走读，不按文件字母序。三件事不在本篇：装配（谁把实现塞进这些工作流）→ [11](11-Composition层-生产装配根.md)；子进程所有权原语 → [13](13-Process层-子进程监督与所有权.md)；`src/application/investigation/` 与 `javascript/` 的内部语义 → 分别见 [23](23-调查记录与重建台账.md) 与 [19](19-Web与浏览器观测.md)。
 
-实测环境：提交 `9541eb1f26cd7d3895b62d515e0edbbae554fcde`、Node `v24.10.0`、darwin、2026-10-27。统计来自 `ls src/application/*.ts | wc -l`（191 个顶层文件）与 `ls -d src/application/*/ | wc -l`（36 个子目录）。
+实测环境：提交 `ba5e4b5ce040adcafa42dce0c127cc1ae8dd08be`（`rea-agents` 7.0.0，2026-12-10）、Node `v26.13.1`（会话实际解释器；`.nvmrc` 钉的是 24.22.1，本篇结论不依赖两者差异）、darwin、2026-12-11 复核。统计来自 `ls src/application/*.ts | grep -v '\.test\.' | wc -l`（**182** 个顶层非测试文件，顶层含测试共 280）与 `ls -d src/application/*/ | wc -l`（**48** 个子目录）；`find src/application -name '*.ts' ! -name '*.test.ts'` = 469 个文件 / 132,098 行。旧基线（`9541eb1f2`，6.8.0）记的是 191 个顶层文件 / 36 个子目录——子目录增多来自新增 provider 的工作流落点。
 
 ## 0 速览
 
@@ -13,7 +13,7 @@
 3. 「dry-run 只出计划」是同一函数的独立分支：`src/application/Setup.ts 函数：runSetupWorkflow 偏移：+164` 直接返回 `{ status: "planned", plannedActions, ... }`，**在批准检查之前**。
 4. 备份是**内容寻址**的：首选 `${configPath}.rea.backup`；字节不匹配本次事务的原文时，复制到 `${configPath}.rea.backup.<sha256>.recovery` 且用 `COPYFILE_EXCL` 拒绝覆盖（`src/application/SetupRecoveryBackup.ts 函数：selectCurrentRecoveryBackup 偏移：+30` 与 `函数：copyExclusive 偏移：+0`）。
 5. `DshCordis*` 不是逆向目标格式：它是 **client 注册方言**。`dsh` 客户端（`DSH_CLIENT_PACKAGE = "@deepseek-ai/dsh-mcp-client"`）用一份 Cordis 补丁 YAML `cordis.patch.yml` 声明 MCP 服务器，REA 要在其中幂等地增删自己那一条 `id: "rea-mcp"`，并且**永不执行** `!js` 表达式（`src/application/DshCordisYaml.ts Type：CordisExpression`，注释「Expression source is never a literal value and is never evaluated by REA」）。
-6. 可用性判断集中在**一处**：`src/application/CapabilityInventory.ts 函数：buildCapabilityInventory 偏移：+0` 以 `TOOL_CONTRACTS` 的顺序映射，输入是一次 `sessionStatus` 观测 + `AvailabilityPolicy` + client 特性声明；`Const：HOST_RESTRICTED_FEATURES`（同文件）列出 9 项「本机跑不了」的集成。catalog 顺序不选择操作 —— 映射源是契约表本身。
+6. 可用性判断集中在**一处**：`src/application/CapabilityInventory.ts 函数：buildCapabilityInventory 偏移：+0` 以 `TOOL_CONTRACTS` 的顺序映射，输入是一次 `sessionStatus` 观测 + `AvailabilityPolicy` + `isToolAdvertised` 谓词（签名 `buildCapabilityInventory(sessionStatus, policy, isToolAdvertised = () => true)`，CapabilityInventory.ts:324）；`src/contracts/toolAvailability.ts Const：HOST_RESTRICTED_FEATURES`:2 列出 10 项「本机跑不了」的集成（packetCapture、pcapCapture、signalRecording、evmInterface、binaryLayout、recordedCrash、firmwareInspection、firmwareExtraction、javascriptRecovery、persistentDebugger；类型 `HostRestrictedFeature`:14，消费点 `src/server/sessionAvailabilityPolicy.ts`:14 与 `src/application/CapabilityInventory.ts 函数：hostRestrictedAvailability 偏移：+0`（非导出，:825；调用点 :765））。catalog 顺序不选择操作 —— 映射源是契约表本身。
 7. 一次性 CLI 分析与常驻 MCP 分析共用同一批零件：`src/application/DirectAnalysis.ts 函数：runDirectAnalysis 偏移：+0` 只做「开 session → 执行 → 清理」，清理与主错误的合并交给 `src/application/DirectAnalysisCleanup.ts 函数：withSessionCleanup 偏移：+0`。
 8. 每个能力子目录几乎都是 `XxxPort.ts` + `XxxService.ts` 成对：Port 是**可替换引擎边界**（含 `close()` 的重试语义），Service 是**CLI/MCP 共享的校验与 Evidence 组装**。见 §6 的原文注释证据。
 
@@ -97,7 +97,7 @@ const permitsCapabilityFallback = (error) =>
 - `Const：NAVIGATION_CONTEXT_MODES`：`current_selection` 需要 `current_document` + `current_address` + `resolve_containing_procedure`；`explicit_document` 只需要后两个 —— 这就是「显式地址可以没有当前文档」的能力侧证据。
 - `src/application/CapabilityInventory.ts` `函数：compactToolAvailability 偏移：+0`（同文件有三处重载声明）把可用性压成给发现流程用的紧凑形状。
 
-`CapabilityClientRequirements.ts`（27 行）补上 MCP 侧：`Const：NO_CLIENT_FEATURES` 是「调用方没给特性声明时的空 MCP 客户端特性」，`函数：clientRequirementsFor 偏移：+0` 把工具的 client 需求投影到协商结果上。
+`CapabilityClientRequirements.ts` 已删除（634e566c09「refactor(capabilities): remove inert client requirement facade」）。现状：`client_requirements` 由契约 schema 声明（`src/contracts/toolOutputSchemaPrimitives.ts`:448），`src/application/CapabilityInventory.ts` 用非导出 `函数：emptyClientRequirements`:415（`{required:[],optional:[],missing_required:[],missing_optional:[]}`）填 `client_requirements`（:379），`Type：ClientRequirements = ToolAvailability["client_requirements"]`:412；`函数：compactToolAvailability` 的实现体（`src/application/CapabilityInventory.ts`:435，重载声明 :427/:431/:435）用「同一引用或 JSON 相等」把共享 client 需求的工具折进同一组（`availability[0]?.client_requirements ?? emptyClientRequirements()` 在偏移 `+5`）。
 
 ### 2.5 `BinaryTargetResolver.ts`：1384 行的「读一个描述符」
 
@@ -121,7 +121,7 @@ const permitsCapabilityFallback = (error) =>
 | 符号 | 文件 | 关键行为 |
 |---|---|---|
 | `函数：resolveProcedureAddress 偏移：+0` | `src/application/ProcedureAddressResolution.ts` | 只调 `procedure_address` 操作；返回值必须是非空字符串，否则 `AnalysisOutputError("provider returned no canonical procedure address")` |
-| `函数：resolveXrefsAddress 偏移：+11` | `src/application/XrefsAddressResolution.ts` | 已是十六进制形态（`/^[0-9a-f]+$/iu`、`/^0x/iu`、`/:0x/iu`）就原样返回 —— 「Resolve a CLI symbol selector without changing existing address spellings」；否则解析符号名，未知名字给 `AnalysisInputError` 并附可执行的建议文案 |
+| 名称/地址选择器归一 | `src/domain/native/nativeSymbolSelector.ts 函数：selectNativeSymbol 偏移：+0`（:85，`NativeSymbolMatch = "exact_name" \| "import_name"`，状态 resolved/ambiguous/unresolved）+ `src/application/NativeSymbolSelection.ts 函数：resolveNativeSymbol 偏移：+0`（:88） | `XrefsAddressResolution.ts` 已被 cab39c640a「fix(native)!: resolve name and import selectors through one owner (#14250)」删除。地址形态判据是 `Const：ADDRESS_SELECTOR = /^(?:[A-Za-z_][\w.-]*:)?0x[0-9a-f]+$/iu`（NativeSymbolSelection.ts:203）；空地址直接 `AnalysisOutputError`「Invalid symbol inventory entry at index N」（:126~+131）；未知名给 `AnalysisInputError`「Unknown analyzed symbol name … Use an exact analyzed code or data name or a hexadecimal address.」（:243） |
 | `函数：traceLiteralFeature 偏移：+0` | `src/application/EnhancedLiteralTracing.ts` | 「Trace matching strings and procedures through provider xrefs」，输入 `interface LiteralTraceInput` |
 | `函数：getNavigationContext 偏移：+0` | `src/application/AnalysisContextQueries.ts` | 「Compose the provider's volatile selection state into one coherent query」 |
 | 同上 `src/application/inspectAddressContext 偏移：+0` | 同上 | 「Inspect bounded provider-neutral facets at one explicit reproducible address」 |
@@ -227,7 +227,7 @@ configPath
 ### 3.6 Update 与 Uninstall
 
 - `函数：runUpdate 偏移：+0`（`src/application/Update.ts`，注释「Identify, resolve, install, and verify REA without applying setup changes」）：主流程 `runUpdateWorkflow` 之后**总是**尝试 `host.close?.()`；主失败 + 清理失败 → `AggregateError([primaryFailure, new Error(cleanupFailure)], "Update failed and its resource cleanup remains incomplete.")`；仅清理失败 → 返回 `{ ...result, cleanupFailure }`。
-- `Type：UpdateInstallation = NpmInstallation | BunInstallation`；`函数：updateInstallCommand 偏移：+0` 解析「确切的包管理器命令」。`src/application/UpdateRuntime.ts` `Const：UPDATE_COMMAND_OUTPUT_BYTES = 4 * 1024 * 1024` 是包管理器回复与诊断的原始字节保留上限。
+- `Type：UpdateInstallation = NpmInstallation | BunInstallation`；`函数：updateInstallCommand 偏移：+0` 解析「确切的包管理器命令」。`src/application/UpdateCommandRunner.ts` 的非导出 `Const：UPDATE_COMMAND_OUTPUT_BYTES = 4 * 1024 * 1024`:23 是包管理器回复与诊断的原始字节保留上限（:197 作 `maxDiagnosticBytes`；超限文案「Update command output exceeded the 4194304-byte complete-output retention budget; reply was not accepted.」:258；截断附注「[Update diagnostics truncated at 4194304 bytes; later output omitted.]」:271）。`函数：updateInstallCommand` 现居 `src/application/Update.ts`:103。
 - 「更新」与「维护既有集成」分离：`src/application/Update.ts Type：UpdateResult` 的注释是「Verified update outcome, **separate from the unapplied integration plan**」，而 `src/application/UpdateMaintenance.ts` 的 `Type：MaintenanceScope`（「Existing REA integrations selected for maintenance, without discovering new targets」）与 `Type：IntegrationMaintenance`（「Unapplied maintenance evidence produced by the updated setup executable」）说明：**新二进制自己产出维护计划，但计划仍未被应用**。
 - `函数：runUninstall 偏移：+0`（`src/application/Uninstall.ts`）的文档注释是这一层最严格的一段：「Remove only REA-owned registrations and managed files… A client configuration that cannot be read safely stops the operation **before anything is removed**; one that fails during removal stops the remaining removals.」
 - `src/application/Uninstall.ts` `Type：DiscoveryProbe { applicable, unresolved }` + `函数：discoveryApplicability 偏移：+0`：「a hit proves installation, a miss leaves it unproven, and any other probe failure leaves it unresolved — never absence」。注释还专门解释 `lstat` 与解析链接的差别：卸载侧用 `lstat` 保证移除安全，setup/doctor 跟随目标，因此同一 dangling link 在两处结论不同 —— 这是「证明归属与证明有效性分离」的字面实现。
@@ -249,8 +249,8 @@ configPath
 | `ClientConfigurationTransaction.ts`（27 行） | `函数：withClientConfigurationTransaction 偏移：+0` | 同一路径串行化 |
 | `ClientConfigurationPublication.ts` | `src/application/ClientConfigurationPublication.ts` `Type：ClientConfigurationWriteError`、`Type：ClientConfigurationSelection`、`Type：ClientConfigurationWriteProblem` | 「Preserve the operation and original cause **before publication cleanup runs**」；`interface ClientConfigurationSelection` 的注释「The original read owner's selection, before merging and preparing a backup」 |
 | `ClientConfigurationCleanup.ts` | `src/application/ClientConfigurationCleanup.ts` `Type：ClientConfigurationPublicationFailure`、`函数：retryClientConfigurationCleanup 偏移：+0` | 「Adopt only capabilities carried by explicit operation outcomes, **never opaque causes**」—— 重试能力必须显式携带 |
-| `ClientRegistration.ts` | `函数：parseClientRegistrationLauncher 偏移：+0`、`函数：parseClientRegistration 偏移：+0` | 「Launcher identity remains usable when unrelated readiness settings are invalid」—— 身份与就绪分离 |
-| `ClientRegistrationStatus.ts` | `函数：readClientRegistrationStatuses 偏移：+0`、`Type：ClientRegistrationStatus`、`Type：UnhealthyClientRegistrationStatus` | 诊断与维护选择共用一次检视：「Project diagnostics from the same inspection used to select maintenance」 |
+| `ClientRegistration.ts` | `函数：parseClientRegistrationLauncher 偏移：+0`（:176）、`函数：parseClientRegistrationActivation 偏移：+0`（:164）、`函数：parseClientRegistrationPolicy 偏移：+0`（:250） | 「Launcher identity remains usable when unrelated readiness settings are invalid」—— 身份与就绪分离 |
+| `ClientRegistrationStatus.ts` | `函数：readClientRegistrationStatuses 偏移：+0`（:185）、`函数：readClientRegistrationInspections 偏移：+0`（:218，「Parse effective registrations and their client-specific activation once. A supplied scope retains failed cleanup; otherwise transfer its exact failure.」）、`Type：ClientRegistrationStatus`:116（= `ClientRegistrationStatusBase` & `state:"aligned" remediation:null` / `state:"stale" remediation:string` / `state:"missing"|"invalid"|"manual"`；旧 `UnhealthyClientRegistrationStatus` 已不存在）、`interface ClientRegistrationInspection`:172 | 诊断与维护选择共用一次检视：「Project diagnostics from the same inspection used to select maintenance」 |
 | `ClientRegistrationEnvironment.ts` | `函数：clientRegistrationEnvironment 偏移：+0` | 「Read explicit REA overrides **without dropping peers** when one value is invalid」；`函数：clientRegistrationEnvironmentDetails 偏移：+0` 「Retain original strings and the parser-owned timeout facts」 |
 | `ClientRegistrationIdentity.ts` | `函数：invokingPackageRunner 偏移：+0`、`函数：withoutPackageRunnerIdentity 偏移：+0` | 识别 `npx`/`bunx` 启动来源（Windows 变量名大小写不敏感），并在写注册时**剥掉**该变量 |
 | `SkillFilePublication.ts` | `src/application/SkillFilePublication.ts` `Type：SkillFilePublication`、`Type：SkillFilePreparationFailure`、`src/application/SkillFilePublication.ts` `Type：SkillFileSnapshot` | 「The read owner's byte-exact original and selected identity」；staged 字节在进入可能失败的发布**之前**被保留 |
@@ -287,7 +287,7 @@ configPath
 - `函数：workflowSnapshotRecord 偏移：+0`：「Convert workflow Evidence into its exact replay binding, when it has a profile」—— 没有 profile 就不伪装成可回放。
 - `函数：recordWorkflowUnknowns 偏移：+0`：「Retain residual workflow questions using the shared investigation policy」。
 
-`EvidenceInputResolver.ts`（70 行）负责「把调用方给的 Evidence 引用变成记录」：`src/application/EvidenceInputResolver.ts` `Type：EvidenceLookup` 由当前调查的 ledger 提供（`src/application/investigation/EvidenceLedger.ts` → 细节见 [23](23-调查记录与重建台账.md)）；`函数：resolveEvidenceInput 偏移：+0`「Resolve an exact reference without selecting a target or running analysis」；`函数：resolvePairedEvidenceRequest 偏移：+0`「Resolve explicitly paired Evidence **without guessing another session's record**」。
+`EvidenceInputResolver.ts`（70 行）负责「把调用方给的 Evidence 引用变成记录」：`src/application/EvidenceInputResolver.ts` `Type：EvidenceLookup` 由当前调查的 ledger 提供（`src/application/investigation/EvidenceLedger.ts` → 细节见 [23](23-调查记录与重建台账.md)）；`函数：resolveEvidenceInput 偏移：+0`（:229）现注释「Resolve an exact reference; callers declare when recovery requires retained closure.」；配对来源由 `函数：resolveEvidenceSource 偏移：+0`（:255）「Resolve one side of a paired source with the same file and ledger owners.」处理（旧 `resolvePairedEvidenceRequest` 与其「without guessing another session's record」注释已不在工作区）。`Type：EvidenceLookup`:27「Read-only lookup supplied by the current investigation's Evidence ledger.」
 
 `EvidenceBundleCommands.ts` / `EvidenceBundleFiles.ts` 是 bundle 的导入/导出/认证面：
 
@@ -299,7 +299,7 @@ configPath
 | `函数：writeEvidenceBundle 偏移：+0` | 「Atomically write deterministic evidence JSON」 |
 | `函数：importEvidenceBundleCommand 偏移：+0` | 校验独立 bundle 并报告**完整**的 record/revision 计数 |
 | `函数：exportEvidenceBundleCommand 偏移：+0` | 校验源 bundle 后原子导出规范字节 |
-| `函数：deliverAnalysisEvidence 偏移：+0` | 「Publish complete parent Evidence **before** delivering it or its linked summary」 |
+| `src/application/EvidenceBundleCommands.ts 函数：publishEvidenceDelivery 偏移：+0`（:118） | 「Publish a complete bundle, then deliver Evidence already projected from it. Cancellation observed before commit leaves no output and retains the complete Evidence. A committed publication wins a later cancellation race; its receipt stays in the typed cancellation as diagnostics.evidence_bundle, and a cleanup failure after commit keeps its own published receipt.」（旧 `deliverAnalysisEvidence` 已被 897784042a 取代；提交判定 `函数：evidenceDeliveryCommitted`:179） |
 | `函数：publishEvidenceDelivery 偏移：+0` | 「Publish a completed bundle and retry its exact staged-output cleanup owner」 |
 | `函数：compareEvidenceBundlesCommand 偏移：+0` | 无会话状态下比较两个已校验 bundle |
 
@@ -425,7 +425,7 @@ uninstall  ─┘                       │  ClientRegistration*  │   XxxPort 
 |---|---|---|
 | `rea setup --yes` 之外没有任何写操作发生 | `src/application/Setup.ts 函数：runSetupWorkflow 偏移：+176` | 未批准 → `needs_confirmation`/`cancelled`；`plannedActions.length === 0` 才免批准 |
 | 计划里有 Hopper 安装但宿主不支持 | `src/application/SetupPlan.ts 函数：hopperInstallRefusal 偏移：+0` | 决策只算一次，提议/显式请求/恢复建议三处一致 |
-| 配置写入前备份被占用 | `src/application/SetupRecoveryBackup.ts 函数：selectCurrentRecoveryBackup 偏移：+46` | `kind: "occupied"`，事务不开始；不会覆盖既有恢复点 |
+| 配置写入前备份被占用 | `src/application/SetupRecoveryBackup.ts 函数：selectCurrentRecoveryBackup 偏移：+31`（`kind: "occupied"` 在 :54；占用后改探 `${firstBackupPath}.${sha256Hex(expected)}.recovery`，:62） | `kind: "occupied"`，事务不开始；不会覆盖既有恢复点 |
 | 备份写入成功但校验不一致 | `src/application/SetupRecoveryBackup.ts 函数：preserveCurrentRecoveryBackup 偏移：+33` | `kind: "unverified"` —— 只「写成功」不算保留成功 |
 | doctor 自身出错却只看到一个原因 | `src/application/Doctor.ts 函数：runDoctorOwned 偏移：+27` | `AggregateError` 路径专门防这件事 |
 | 卸载把一个读不动的配置当不存在 | `src/application/Uninstall.ts 函数：discoveryApplicability 偏移：+0` | `unresolved: true` 阻止后续移除（「stops the operation before anything is removed」） |
@@ -455,116 +455,118 @@ uninstall  ─┘                       │  ClientRegistration*  │   XxxPort 
 
 | 事实 | 文件:符号:行号 |
 |---|---|
-| 操作封闭集合 | `src/application/AnalysisProvider.ts:AnalysisOperation:41` |
-| 原子观察类型 | `src/application/AnalysisProvider.ts:AnalysisExecution:53` |
-| 观察构造器 | `src/application/AnalysisProvider.ts:createAnalysisExecution:87` |
-| 客户端/提供者接口 | `src/application/AnalysisProvider.ts:AnalysisClient:164` |
-| 能力描述符 | `src/application/AnalysisProvider.ts:CapabilityDescriptor:259` |
-| provider 工厂接口 | `src/application/AnalysisProvider.ts:AnalysisProvider:276` |
-| 一次性分析主编排 | `src/application/DirectAnalysis.ts:runDirectAnalysis:116` |
-| provider 语义操作执行 | `src/application/DirectAnalysis.ts:runProviderAnalysis:152` |
-| 托管执行 | `src/application/DirectAnalysis.ts:runManagedProviderExecution:248` |
-| 未开路由的 identity 镜像 | `src/application/DirectAnalysis.ts:Mirror:790` |
-| 一次性清理合并 | `src/application/DirectAnalysisCleanup.ts:withSessionCleanup:11` |
-| 无目标状态读取 | `src/application/DirectAnalysisStatus.ts:runSessionStatus:20` |
-| 增强工具分派器 | `src/application/EnhancedTools.ts:EnhancedTools:115` |
-| 未校验入口 | `src/application/EnhancedTools.ts:execute:119` |
+| 操作封闭集合 | `src/ports/AnalysisProvider.ts:AnalysisOperation:94` |
+| 原子观察类型 | `src/ports/AnalysisProvider.ts:AnalysisExecution:106` |
+| 观察构造器 | `src/ports/AnalysisProvider.ts:createAnalysisExecution:185` |
+| 客户端/提供者接口 | `src/ports/AnalysisProvider.ts:AnalysisClient:307` |
+| 能力描述符 | `src/ports/AnalysisProvider.ts:CapabilityDescriptor:411` |
+| provider 工厂接口 | `src/ports/AnalysisProvider.ts:AnalysisProvider:437` |
+| 一次性分析主编排 | `src/application/DirectAnalysis.ts:runDirectAnalysis:115` |
+| provider 语义操作执行 | `src/application/DirectAnalysis.ts:runProviderAnalysis:179` |
+| 托管执行 | `src/application/DirectAnalysis.ts:runManagedProviderExecution:300` |
+| 未开路由的 provider identity | `src/application/binary/SessionProviderPolicy.ts:routeProviderIdentity:14`（DirectAnalysis 里旧的 route identity 镜像 helper —— 其注释原文「Mirror BinarySession.providerIdentity for a route not opened yet.」—— 已被 f347713e24「refactor(session): share provider replay attribution」删除并并给该 owner：`route.binding?.identity ?? route.identity`，按 operation 取 `route.capabilities.get(operation)?.provider`，enhanced 操作只在唯一 official provider 时归因） |
+| 一次性清理合并 | `src/application/DirectAnalysisCleanup.ts:withSessionCleanup:93` |
+| 无目标状态读取 | `src/application/DirectAnalysisStatus.ts:runSessionStatus:24` |
+| 增强工具分派器 | `src/application/EnhancedTools.ts:EnhancedTools:129` |
+| 未校验入口 | `src/application/EnhancedTools.ts:execute:133` |
 | 已校验入口 | `src/application/EnhancedTools.ts:executeValidated:204` |
-| 能力回退谓词 | `src/application/EnhancedTools.ts:permitsCapabilityFallback:104` |
-| 已校验调用联合 | `src/application/EnhancedToolTypes.ts:ValidatedEnhancedCall:22` |
-| 主机受限特性 | `src/application/CapabilityInventory.ts:HOST_RESTRICTED_FEATURES:69` |
-| Mach-O 目标操作集 | `src/application/CapabilityInventory.ts:MACHO_TARGET_OPERATIONS:229` |
-| 能力清单构建 | `src/application/CapabilityInventory.ts:buildCapabilityInventory:254` |
-| 紧凑可用性投影 | `src/application/CapabilityInventory.ts:compactToolAvailability:342` |
-| 目标解析入口 | `src/application/BinaryTargetResolver.ts:parseBinaryTarget:127` |
-| 文件系统失败分类 | `src/application/BinaryTargetResolver.ts:classifyBinaryTargetFilesystemFailure:558` |
+| 能力回退谓词 | `src/application/EnhancedTools.ts:permitsCapabilityFallback:4` |
+| 已校验调用联合 | `src/application/EnhancedToolTypes.ts:ValidatedEnhancedCall:33` |
+| 主机受限特性 | `src/contracts/toolAvailability.ts:HOST_RESTRICTED_FEATURES:2` |
+| Mach-O 目标操作集 | `src/application/CapabilityInventory.ts:MACHO_TARGET_OPERATIONS:272` |
+| 能力清单构建 | `src/application/CapabilityInventory.ts:buildCapabilityInventory:324` |
+| 紧凑可用性投影 | `src/application/CapabilityInventory.ts:compactToolAvailability:427` |
+| 目标解析入口 | `src/application/BinaryTargetResolver.ts:parseBinaryTarget:141` |
+| 文件系统失败分类 | `src/domain/binaryTargetFilesystemFailure.ts:classifyBinaryTargetFilesystemFailure:10` |
 | 过程地址解析 | `src/application/ProcedureAddressResolution.ts:resolveProcedureAddress:14` |
-| xrefs 地址解析 | `src/application/XrefsAddressResolution.ts:resolveXrefsAddress:14` |
-| 字面量追踪 | `src/application/EnhancedLiteralTracing.ts:traceLiteralFeature:53` |
-| 导航上下文 | `src/application/AnalysisContextQueries.ts:getNavigationContext:38` |
+| 名称选择器归一 | `src/domain/native/nativeSymbolSelector.ts:selectNativeSymbol:85` |
+| 符号解析执行 | `src/application/NativeSymbolSelection.ts:resolveNativeSymbol:88` |
+| 字面量追踪 | `src/application/EnhancedLiteralTracing.ts:traceLiteralFeature:49` |
+| 导航上下文 | `src/application/AnalysisContextQueries.ts:getNavigationContext:75` |
 | 文档解析 | `src/application/AnalysisDocument.ts:resolveAnalysisDocument:19` |
-| 工作流 profile 提交 | `src/application/WorkflowAnalysisProfile.ts:workflowAnalysisProfile:9` |
-| provider 操作执行 | `src/application/ProviderOperationExecution.ts:executeProviderOperation:46` |
-| 晚到取消保全事实 | `src/application/ProviderOperationExecution.ts:keepIncompleteObservation:106` |
+| 工作流 profile 提交 | `src/application/WorkflowAnalysisProfile.ts:workflowAnalysisProfile:18` |
+| provider 操作执行 | `src/application/ProviderOperationExecution.ts:executeProviderOperation:48` |
+| 晚到取消保全事实 | `src/application/ProviderOperationExecution.ts:keepIncompleteObservation:194` |
 | 来源caveat键 | `src/application/SourceLimitations.ts:sourceLimitationKey:15` |
-| caveat渲染 | `src/application/SourceLimitations.ts:renderSourceLimitations:29` |
-| 客户端需求投影 | `src/application/CapabilityClientRequirements.ts:clientRequirementsFor:12` |
-| setup 主编排 | `src/application/Setup.ts:runSetup:41` |
-| setup 工作流 | `src/application/Setup.ts:runSetupWorkflow:100` |
-| Hopper 安装动作 | `src/application/Setup.ts:installHopperAction:436` |
-| skill 安装动作 | `src/application/Setup.ts:installSkillAction:489` |
-| 只读发现 | `src/application/SetupPlan.ts:discoverSetupState:46` |
-| 动作预检 | `src/application/SetupPlan.ts:planSetupActions:145` |
-| 计划披露 | `src/application/SetupPlan.ts:setupPlan:299` |
-| 安装拒绝 | `src/application/SetupPlan.ts:hopperInstallRefusal:392` |
-| 安装资格 | `src/application/SetupPlan.ts:hopperInstallEligibility:405` |
-| 备份选择 | `src/application/SetupRecoveryBackup.ts:selectCurrentRecoveryBackup:27` |
-| 备份保留 | `src/application/SetupRecoveryBackup.ts:preserveCurrentRecoveryBackup:101` |
-| 排他复制 | `src/application/SetupRecoveryBackup.ts:copyExclusive:86` |
-| 备份调用点 | `src/application/SetupClientConfiguration.ts:preserveCurrentRecoveryBackup:332` |
-| 清理归属 | `src/application/SetupCleanupOwner.ts:SetupCleanupOwner:193` |
-| doctor 入口 | `src/application/Doctor.ts:runDoctor:208` |
-| doctor 自带 host | `src/application/Doctor.ts:runDoctorOwned:218` |
-| doctor 报告形状 | `src/application/Doctor.ts:DoctorReport:151` |
-| provider 检视注入 | `src/application/Doctor.ts:DoctorProviderInspection:95` |
-| 系统 host | `src/application/Doctor.ts:systemDoctorHost:533` |
-| scope 规范化 | `src/application/DoctorScope.ts:normalizeDoctorScope:40` |
-| scope 分区 | `src/application/DoctorScope.ts:scopeDoctorChecks:55` |
-| update 编排 | `src/application/Update.ts:runUpdate:141` |
-| 安装命令解析 | `src/application/Update.ts:updateInstallCommand:87` |
-| 包管理器输出上限 | `src/application/UpdateRuntime.ts:UPDATE_COMMAND_OUTPUT_BYTES:40` |
-| npm 安装识别 | `src/application/UpdateRuntime.ts:detectNpmInstallation:144` |
-| 维护计划类型 | `src/application/UpdateMaintenance.ts:IntegrationMaintenance:29` |
-| 卸载编排 | `src/application/Uninstall.ts:runUninstall:153` |
-| 归属探针 | `src/application/Uninstall.ts:DiscoveryProbe:324` |
-| 适用性判定 | `src/application/Uninstall.ts:discoveryApplicability:332` |
-| 系统卸载 host | `src/application/Uninstall.ts:systemUninstallHost:436` |
-| 客户端位置真相源 | `src/application/SupportedClients.ts:SetupClient:17` |
-| dsh 补丁路径 | `src/application/SupportedClients.ts:dshPatchDirectory:230` |
-| 注册解析 | `src/application/ClientRegistration.ts:parseClientRegistration:126` |
-| 注册状态读取 | `src/application/ClientRegistrationStatus.ts:readClientRegistrationStatuses:113` |
-| 方言联合 | `src/application/ClientConfigurationDocument.ts:ClientRegistrationDialect:41` |
-| 写错误类型 | `src/application/ClientConfigurationPublication.ts:ClientConfigurationWriteError:36` |
+| caveat渲染 | `src/application/SourceLimitations.ts:renderSourceLimitations:36` |
+| 客户端需求空值 | `src/application/CapabilityInventory.ts:emptyClientRequirements:415` |
+| 可用性紧凑分组 | `src/application/CapabilityInventory.ts:compactToolAvailability:435` |
+| setup 主编排 | `src/application/Setup.ts:runSetup:97` |
+| setup 工作流 | `src/application/Setup.ts:runSetupWorkflow:202` |
+| Hopper 安装动作 | `src/application/Setup.ts:installHopperAction:575` |
+| skill 安装动作 | `src/application/Setup.ts:installSkillAction:636` |
+| 只读发现 | `src/application/SetupPlan.ts:discoverSetupState:57` |
+| 动作预检 | `src/application/SetupPlan.ts:planSetupActions:156` |
+| 计划披露 | `src/application/SetupPlan.ts:setupPlan:349` |
+| 安装拒绝 | `src/application/SetupPlan.ts:hopperInstallRefusal:449` |
+| 安装资格 | `src/application/SetupPlan.ts:hopperInstallEligibility:461` |
+| 备份选择 | `src/application/SetupRecoveryBackup.ts:selectCurrentRecoveryBackup:23` |
+| 备份保留 | `src/application/SetupRecoveryBackup.ts:preserveCurrentRecoveryBackup:86` |
+| 排他复制 | `src/application/SetupRecoveryBackup.ts:copyExclusive:71` |
+| 备份调用点 | `src/application/SetupClientConfiguration.ts:preserveCurrentRecoveryBackup:81` |
+| 清理归属 | `src/application/SetupCleanupOwner.ts:SetupCleanupOwner:186` |
+| doctor 入口 | `src/application/Doctor.ts:runDoctor:276` |
+| doctor 自带 host | `src/application/Doctor.ts:runDoctorOwned:286` |
+| doctor 报告形状 | `src/application/Doctor.ts:DoctorReport:212` |
+| provider 检视注入 | `src/application/Doctor.ts:DoctorProviderInspection:24` |
+| 系统 host | `src/application/Doctor.ts:systemDoctorHost:1058` |
+| scope 规范化 | `src/application/DoctorScope.ts:normalizeDoctorScope:157` |
+| scope 分区 | `src/application/DoctorScope.ts:scopeDoctorChecks:200` |
+| update 编排 | `src/application/Update.ts:runUpdate:160` |
+| 安装命令解析 | `src/application/Update.ts:updateInstallCommand:103` |
+| 包管理器输出上限 | `src/application/UpdateCommandRunner.ts:UPDATE_COMMAND_OUTPUT_BYTES:23` |
+| npm 安装识别 | `src/application/UpdateRuntime.ts:detectNpmInstallation:41` |
+| 维护计划类型 | `src/application/UpdateMaintenance.ts:IntegrationMaintenance:43` |
+| 卸载编排 | `src/application/Uninstall.ts:runUninstall:166` |
+| 归属探针 | `src/application/Uninstall.ts:DiscoveryProbe:365` |
+| 适用性判定 | `src/application/Uninstall.ts:discoveryApplicability:373` |
+| 系统卸载 host | `src/application/Uninstall.ts:systemUninstallHost:487` |
+| 客户端位置真相源 | `src/application/SupportedClients.ts:SetupClient:80` |
+| dsh 补丁路径 | `src/application/SupportedClients.ts:dshPatchDirectory:500` |
+| 注册解析 | `src/application/ClientRegistration.ts:parseClientRegistrationLauncher:176` |
+| 注册状态读取 | `src/application/ClientRegistrationStatus.ts:readClientRegistrationStatuses:185` |
+| 方言联合 | `src/application/ClientConfigurationDocument.ts:ClientRegistrationDialect:69` |
+| 写错误类型 | `src/application/ClientConfigurationPublication.ts:ClientConfigurationWriteError:47` |
 | 清理重试 | `src/application/ClientConfigurationCleanup.ts:retryClientConfigurationCleanup:57` |
-| Cordis 表达式 | `src/application/DshCordisYaml.ts:CordisExpression:18` |
-| Cordis 文档 | `src/application/DshCordisYaml.ts:DshCordisYaml:24` |
-| dsh 条目 id | `src/application/DshCordisPatch.ts:DSH_ENTRY_ID:16` |
-| dsh 客户端包 | `src/application/DshCordisPatch.ts:DSH_CLIENT_PACKAGE:17` |
-| 补丁解释器 | `src/application/DshCordisPatch.ts:DshCordisDocument:35` |
-| 归属优先于合法性 | `src/application/DshCordisPatch.ts:config:142` |
-| 就绪判定 | `src/application/DshCordisPatch.ts:ready:179` |
-| 目标条目形状 | `src/application/DshCordisPatch.ts:dshClientRegistrationEntry:469` |
-| 组合工作流执行 | `src/application/WorkflowEvidence.ts:executeComposedWorkflow:66` |
-| 工作流 Evidence | `src/application/WorkflowEvidence.ts:createWorkflowEvidence:155` |
-| 回放绑定 | `src/application/WorkflowEvidence.ts:workflowSnapshotRecord:215` |
-| 未知项记录 | `src/application/WorkflowEvidence.ts:recordWorkflowUnknowns:261` |
-| bundle 读取 | `src/application/EvidenceBundleFiles.ts:readEvidenceBundle:38` |
-| 不可变快照读取 | `src/application/EvidenceBundleFiles.ts:readImmutableEvidenceBundle:47` |
-| bundle 认证 | `src/application/EvidenceBundleFiles.ts:authenticateEvidenceBundleValue:83` |
-| Evidence 先于摘要交付 | `src/application/EvidenceBundleCommands.ts:deliverAnalysisEvidence:77` |
-| 交付重试 | `src/application/EvidenceBundleCommands.ts:publishEvidenceDelivery:146` |
-| Evidence 引用解析 | `src/application/EvidenceInputResolver.ts:resolveEvidenceInput:10` |
-| 进度上报 | `src/application/ProgressReporter.ts:createProgressReporter:16` |
-| 静默进度表面 | `src/application/ProgressReporter.ts:silentProgressReporter:53` |
-| JSON 读取 | `src/application/JsonFiles.ts:readJsonFile:58` |
-| 成员级读取 | `src/application/JsonInputFile.ts:readJsonObjectFile:145` |
-| 堆估算 | `src/application/JsonInputFile.ts:nativeJsonParseRequiredBytes:121` |
+| Cordis 表达式 | `src/application/DshCordisYaml.ts:CordisExpression:22` |
+| Cordis 文档 | `src/application/DshCordisYaml.ts:DshCordisYaml:28` |
+| dsh 条目 id | `src/application/DshCordisPatch.ts:DSH_ENTRY_ID:32` |
+| dsh 客户端包 | `src/application/DshCordisPatch.ts:DSH_CLIENT_PACKAGE:33` |
+| 补丁解释器 | `src/application/DshCordisPatch.ts:DshCordisDocument:60` |
+| 归属优先于合法性 | `src/application/DshCordisPatch.ts:config:70` |
+| 就绪判定 | `src/application/DshCordisPatch.ts:ready:254` |
+| 目标条目形状 | `src/application/DshCordisPatch.ts:dshClientRegistrationEntry:608` |
+| 组合工作流执行 | `src/application/WorkflowEvidence.ts:executeComposedWorkflow:115` |
+| 工作流 Evidence | `src/application/WorkflowEvidence.ts:createWorkflowEvidence:275` |
+| 回放绑定 | `src/application/WorkflowEvidence.ts:workflowSnapshotRecord:482` |
+| 未知项记录 | `src/application/WorkflowEvidence.ts:recordWorkflowUnknowns:520` |
+| bundle 读取 | `src/application/EvidenceBundleFiles.ts:readEvidenceBundle:67` |
+| 不可变快照读取 | `src/application/EvidenceBundleFiles.ts:readImmutableEvidenceBundle:76` |
+| bundle 认证 | `src/application/EvidenceBundleFiles.ts:authenticateEvidenceBundleValue:136` |
+| 完整包先于交付 Evidence | `src/application/EvidenceBundleCommands.ts:publishEvidenceDelivery:118` |
+| 交付重试 | `src/application/EvidenceBundleCommands.ts:publishEvidenceDelivery:118` |
+| Evidence 引用解析 | `src/application/EvidenceInputResolver.ts:resolveEvidenceInput:229` |
+| 进度上报 | `src/ports/ProgressReporter.ts:createProgressReporter:22` |
+| 静默进度表面 | `src/ports/ProgressReporter.ts:silentProgressReporter:61` |
+| JSON 读取 | `src/application/JsonFiles.ts:readJsonFile:56` |
+| 成员级读取 | `src/application/JsonInputFile.ts:readJsonObjectFile:230` |
+| 堆估算 | `src/application/JsonInputFile.ts:nativeJsonParseRequiredBytes:192` |
 | 输入封口 | `src/application/OwnedJsonInput.ts:sealOwnedJsonInput:33` |
-| UTF-8 JSON 解码 | `src/application/Utf8JsonInput.ts:parseUtf8Json:18` |
-| 描述符清理重试 | `src/application/RegularFileRead.ts:retryRegularFileCleanup:102` |
-| Hopper 下载上限 | `src/application/HopperDownload.ts:HOPPER_DOWNLOAD_BYTES:2` |
-| 厂商发布源常量 | `src/application/HopperReleaseFeed.ts:HOPPER_LINUX_PRIMARY_FINGERPRINT:16` |
-| launcher 候选 | `src/application/HopperLauncherDiscovery.ts:hopperLauncherDiscovery:28` |
-| macOS 披露 | `src/application/MacHopper.ts:macHopperInstallDisclosure:77` |
-| Linux 披露 | `src/application/LinuxHopper.ts:linuxHopperInstallDisclosure:55` |
-| 已验证发布者 | `src/application/LinuxHopperPublisher.ts:LinuxHopperPublisher:97` |
-| 发布者清理重试 | `src/application/LinuxHopperPublisher.ts:retryLinuxHopperPublisherCleanup:1030` |
-| Python 运行时检视 | `src/application/LinuxHopperPython.ts:inspectLinuxHopperPythonRuntime:74` |
-| macOS launcher 根 | `src/application/MacHopperPaths.ts:macHopperApplicationRoots:22` |
-| WASM 端口注释 | `src/application/wasm/WasmArtifactPort.ts:WasmArtifactPort:21` |
-| WASM 服务外壳 | `src/application/wasm/WasmArtifactService.ts:WasmArtifactService:24` |
-| Web 资源清理聚合 | `src/application/closeOwnedWebResources.ts:closeOwnedWebResources:6` |
-| Web 脚本一致性校验 | `src/application/ValidateSelectedWebScript.ts:validateSelectedWebScript:12` |
+| UTF-8 JSON 解码 | `src/application/Utf8JsonInput.ts:parseUtf8Json:19` |
+| 描述符清理重试 | `src/process/RegularFileRead.ts:retryRegularFileCleanup:109` |
+| Hopper 下载上限 | `src/application/HopperDownload.ts:HOPPER_DOWNLOAD_BYTES:52` |
+| 厂商发布源常量 | `src/application/HopperReleaseFeed.ts:HOPPER_LINUX_PRIMARY_FINGERPRINT:116` |
+| launcher 候选 | `src/hopperPaths/HopperLauncherDiscovery.ts:hopperLauncherDiscovery:49` |
+| macOS 披露 | `src/application/MacHopper.ts:macHopperInstallDisclosure:108` |
+| Linux 披露 | `src/application/LinuxHopper.ts:linuxHopperInstallDisclosure:139` |
+| 已验证发布者 | `src/application/LinuxHopperPublisher.ts:LinuxHopperPublisher:106` |
+| 发布者清理重试 | `src/application/LinuxHopperPublisher.ts:retryLinuxHopperPublisherCleanup:1049` |
+| Python 运行时检视 | `src/application/LinuxHopperPython.ts:inspectLinuxHopperPythonRuntime:76` |
+| macOS launcher 根 | `src/hopperPaths/MacHopperPaths.ts:macHopperApplicationRoots:23` |
+| WASM 端口注释 | `src/ports/wasm/WasmArtifactPort.ts:WasmArtifactPort:23` |
+| WASM 服务外壳 | `src/application/wasm/WasmArtifactService.ts:WasmArtifactService:33` |
+| Web 资源清理聚合 | `src/application/closeOwnedWebResources.ts:closeOwnedWebResources:8` |
+| Web 脚本一致性校验 | `src/application/ValidateSelectedWebScript.ts:validateSelectedWebScript:16` |
 
 ## 13 相关篇
 

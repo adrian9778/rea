@@ -1,5 +1,7 @@
 # 05 · 会话与 Provider 选择
 
+> 版本基线同 [00 §9](00-docs-style-guide.md#9-版本基线)（提交 `ba5e4b5ce040adcafa42dce0c127cc1ae8dd08be`，`rea-agents@7.0.0`）；本篇锚点已于 2026-12-12 按当前工作区源码复核（anchor-check issues: 0）。
+
 > 第三层（L3）拆解：一个进程内**唯一**的 `BinarySession` 如何为「一个目标」选出**一个**深度分析 provider，并把这次选择固化成不可变绑定；以及为什么架构图说的 `deterministic selection, no fallback` 在源码里是**分支 + 抛错**，而不是注释。属于 CLI 与 MCP 共享的 application/composition 层，不启子进程、不碰引擎。
 >
 > 边界澄清：本篇讲「选谁、绑什么、谁负责关」；不讲 Evidence 内容（见 06）、不讲 provider 内部协议（见 15~21）、不讲 composition 全量装配根（见 11）。
@@ -68,11 +70,11 @@ src/application/binary/BinarySessionComposition.ts 函数：composeBinarySession
 
 ### 2.1 注册：四个深度 provider + N 个辅助 provider
 
-深度候选数组在 composition 层一次性给出：`src/composition/binary.ts 函数：composeDeepBinarySession 偏移：+29`，字面量 `[hopper, ghidra, ida, kuna]`。四家都实现 `AnalysisProviderCandidate`（`src/application/AnalysisProvider.ts Type：AnalysisProviderCandidate`），即 `AnalysisProvider` 加 `resolveAnalysisProfile` / `inspectAvailability` / `inspectTargetSupport`（`函数：resolveAnalysisProfile 偏移：+0` 于该 interface 内）。
+深度候选数组在 composition 层一次性给出：`src/composition/binary.ts 函数：composeDeepBinarySession 偏移：+29`，字面量 `[hopper, ghidra, ida, kuna]`。四家都实现 `AnalysisProviderCandidate`（`src/ports/AnalysisProvider.ts Type：AnalysisProviderCandidate`），即 `AnalysisProvider` 加 `resolveAnalysisProfile` / `inspectAvailability` / `inspectTargetSupport`（`函数：resolveAnalysisProfile 偏移：+0` 于该 interface 内）。
 
 注册期做四件「当场就抛 `TypeError`」的事（`src/application/binary/AnalysisProviderRegistry.ts 函数：constructor`）：
 
-1. id 必须过 `analysisProviderIdSchema`，且不得等于保留字 `auto`（`+8`、`+13~+14`；schema 定义 `src/contracts/providerSelection.ts Type：analysisProviderIdSchema`）。
+1. id 必须过 `analysisProviderIdSchema`，且不得等于保留字 `auto`（`+8`、`+13~+14`；schema 定义 `src/domain/providerSelection.ts Type：analysisProviderIdSchema`）。
 2. id 不得重复（`+15~+16`）。
 3. 每个 `CapabilityDescriptor.provider` 必须与 `identity()` 三键（id/name/version）逐字相等，否则报 `published mismatched capability provenance`（`+19~+26`）。
 4. 同一 provider 不得重复声明同一 operation（`+27~+31`）。
@@ -152,7 +154,7 @@ src/application/binary/BinarySessionComposition.ts 函数：composeBinarySession
 
 诊断文本由 `providerSelectionDiagnostic` 生成（形如 `Analysis provider selection failed (ambiguous) for auto; candidates: ghidra, hopper, ida, kuna`），`userMessage` 由 `providerSelectionUserMessage` 的 switch 逐 reason 给出。`ambiguous` 的 userMessage 原文：`Multiple analysis providers support this target. Choose one with provider_id, --provider, or REA_ANALYSIS_PROVIDER.` —— 即**恢复动作是让用户点名，而不是系统自己点**。
 
-`rejections` 由 `candidateRejections` 生成（`src/application/binary/AnalysisProviderRegistry.ts 函数：candidateRejections`）：把每个候选的 `availability === "unavailable"` 与 `targetSupport === "unsupported"` 摊平成 `{providerId, code, reason, diagnostics}`。code 取值受 `PROVIDER_REJECTION_CODES` 白名单约束（`src/contracts/providerSelection.ts Type：PROVIDER_REJECTION_CODES`，13 项）。`selectionError` 默认 `operation` 为 `"open_binary"`。
+`rejections` 由 `src/application/binary/AnalysisProviderCandidateDiagnostics.ts 函数：withCandidateRejections 偏移：+0`（非导出 `函数：candidateRejections 偏移：+0` 在同文件 :27）生成：把每个候选的 `availability === "unavailable"` 与 `targetSupport === "unsupported"` 摊平成 `ProviderSelectionRejection`（`{providerId, origin, code, reason, remediation?, diagnostics}`，`selectedRejection` 注释「Name the observation a rejection came from so availability cannot read as a refusal.」；`analysisErrorFromIssues` 只留防御性诊断拷贝——「ProviderSelectionError owns the single defensive diagnostic copy.」）。code 取值受 `PROVIDER_REJECTION_CODES` 白名单约束（`src/domain/providerSelection.ts Type：PROVIDER_REJECTION_CODES`，13 项）。`selectionError` 默认 `operation` 为 `"open_binary"`。
 
 多候选并发评估里**部分失败**时，聚合由 `providerInspectionFailure` 完成：先挑一个「非取消」的主错（`函数：providerInspectionFailure 偏移：+13~+16`），把所有失败原样放进 `diagnostics.profile_errors` 或 `readiness_errors`，再用 `AggregateError` 包 cause，并把 `cleanupIncomplete` 的子错通过 `bindCleanupDependencies` 挂上（`函数：providerInspectionFailure 偏移：+30~+63`、`+85`）。单失败且上下文允许时直接透传原错（`+24~+29`）。
 
@@ -171,7 +173,7 @@ src/application/binary/BinarySessionComposition.ts 函数：composeBinarySession
 | 未绑定路由（`binding: null`） | `函数：#selectTarget 偏移：+39`、`函数：#selectAutomatically 偏移：+61` | 这不是「换第二个深度候选」，而是「本次不需要深度 provider」；此时深度 operation 会精确报错（§3.5），没有任何深度工作被挪给别人 |
 | 空路由里的 `CompositeProvider` 折叠 | `src/application/binary/SessionProviderRouter.ts 函数：selectableRoute 偏移：+10~+21` | 只在 `binding === null` 且辅助数量 `=== 1` 时省掉复合层；一旦有深度 binding 就必然走 `CompositeProvider`，不存在「主 provider 失败自动改用辅助」的分派 |
 | 辅助声明的 `available` 过滤 | `src/composition/auxiliaryAnalysisProviders.ts 函数：auxiliaryAnalysisProviderDeclarations`、`LazyAnalysisProvider` | 判据是 capability 声明里的 `available` 布尔，属同一族的「声明即真相」，不涉及跨 provider 迁移 |
-| MCP 观测端口加载失败 | `src/application/OptionalObservationProviders.ts 函数：optionalProviderUnavailable` | 完全不同的机制（§5.3），失败变成该端口的 `AnalysisCapabilityUnavailableError`，从不影响深度选择 |
+| MCP 观测端口加载失败 | `src/ports/OptionalObservationProviders.ts 函数：optionalProviderUnavailable` | 完全不同的机制（§5.3），失败变成该端口的 `AnalysisCapabilityUnavailableError`，从不影响深度选择 |
 
 另外一条**反向**的严格性值得记：`src/application/binary/BinarySession.ts 函数：withAdmittedExternalMutation 偏移：+48~+54` 在路由 binding id 为 `ghidra` 时**拒绝**外部改写，理由是重绑会丢弃其临时分析编辑（错误原文 `Close the active Ghidra session explicitly before an external mutation; rebinding would discard its ephemeral analysis edits.`）。即绑定不仅不自动退让，还会主动挡掉会破坏它的事件。
 
@@ -277,14 +279,14 @@ resolvedRoute = (sameTarget && options.providerId === undefined && current !== u
 | 类型 | `AnalysisProvider` / `AnalysisProviderCandidate` | `BrowserObservationPort` 等五个端口 |
 | 容器 | `SessionProviderRouter` + `CompositeProvider` | `OptionalObservationProviders` 对象字面量 |
 | 装配 | `src/composition/binary.ts` | `src/composition/optionalObservationProviders.ts 函数：loadOptionalObservationProviders` |
-| 失败语义 | `Result<..., AnalysisError>` 或构造期 `TypeError` | 记录 `OptionalProviderLoadFailure{providerId, reason}`，被点到该端口时抛 `AnalysisCapabilityUnavailableError`，原因串原文 `Adapter could not load: ${failure.reason}`（`src/application/OptionalObservationProviders.ts 函数：optionalProviderUnavailable`） |
+| 失败语义 | `Result<..., AnalysisError>` 或构造期 `TypeError` | 记录 `OptionalProviderLoadFailure{providerId, reason}`，被点到该端口时抛 `AnalysisCapabilityUnavailableError`，原因串原文 `Adapter could not load: ${failure.reason}`（`src/ports/OptionalObservationProviders.ts 函数：optionalProviderUnavailable`） |
 | 是否影响 provider 选择 | 是（唯一真相源） | **完全不影响**；`keyof OptionalObservationProviders | "fridaInstrumentation"` 都不出现在 registry/router 里 |
 
 所以「`optionalObservationProviders` 的降级」和「深度绑定无 fallback」不构成矛盾：它们连同一张候选表都不共用。
 
 ### 5.4 bundle resource 侧路
 
-`composeBinarySession` 第三参数 `bundleResourceFactory`（`src/composition/binary.ts 函数：createBundleResourceFactory`）为 app bundle 资源根单独造 client，能力用 `BUNDLE_ARTIFACT_RESOURCE_OPERATIONS` / `BUNDLE_NATIVE_RESOURCE_OPERATIONS` 两个集合过滤（同函数 `+21~+26`）。它按 `root` 而非按 target/profile 绑定，生命周期由 `#activeBundleResources` / `#pendingBundleResourceCleanup` 独立管理（`src/application/binary/BinarySession.ts 函数：openBundleResources`、`函数：#retryPendingBundleResourceCleanup`）。
+`composeBinarySession` 第三参数 `bundleResourceFactory`（`src/composition/bundleResources.ts 函数：createBundleResourceFactory 偏移：+0`）为 app bundle 资源根单独造 client：动态 import `ArtifactProvider` + `NativeMacOSProvider`（偏移 `+4~+7`），能力用 `src/ports/BundleResourceOperations.ts Const：BUNDLE_ARTIFACT_RESOURCE_OPERATIONS` / `Const：BUNDLE_NATIVE_RESOURCE_OPERATIONS` 两个集合过滤（偏移 `+16~+26`），`combineBundleResourceClients` 把两个 client 合一。它按 `root` 而非按 target/profile 绑定，生命周期由 `#activeBundleResources` / `#pendingBundleResourceCleanup` 独立管理（`src/application/binary/BinarySession.ts 函数：openBundleResources`、`函数：#retryPendingBundleResourceCleanup`）。
 
 ## 6 会话生命周期与所有权
 
@@ -309,7 +311,7 @@ CLI 一次性路径（`rea analyze ...` 单命令）另有一层「拥有关闭�
 - `withSessionCleanup` 把 `session.close()` 放在执行之后（`函数：withSessionCleanup 偏移：+18`），执行本身抛异常时也先关再抛（`偏移：+9~+16`）；双失败时聚合成 `AggregateError([cause, closed.error], "Analysis and provider cleanup both failed")`（`偏移：+11~+15`）。
 - 关闭失败但执行成功时，成功结果被改写成 `code: "cleanup_incomplete"` 且 `retryable: false`，同时把 `resources: error.cleanupResources` 与 `partial_observation: result.value` 一起留下（`函数：directAnalysisCleanupFailure 偏移：+10~+17`、`+25~+31`）。`[推导]` 语义即「清理未确认 ⇒ 这次答案不能当成功重放」，但仍保留部分观察。
 - provider 侧客户端关闭统一经 `src/providers/AnalysisClientCleanup.ts 函数：closeAnalysisClient`（session 与 bundle resource 两处调用点在 `src/application/binary/BinarySession.ts`：`函数：#retryPendingCleanup 偏移：+11`、`函数：#retryPendingBundleResourceCleanup 偏移：+9`）。
-- registry 的 profile 文件用 `src/artifacts/AnalysisCleanupLease.ts 函数：forCloseOwner` 绑定 owner（`src/application/binary/AnalysisProviderRegistry.ts` 类内 `#profileOwner` retain 分支），清理异常经 `ArtifactReaderFailure.cleanupObservation` 归一后包成 `ProviderCleanupError("rea", ...)`（`函数：#closeOwnedResources 偏移：+13~+23`）。
+- registry 的 profile 文件用 `src/resources/AnalysisCleanupLease.ts 函数：forCloseOwner` 绑定 owner（`src/application/binary/AnalysisProviderRegistry.ts` 类内 `#profileOwner` retain 分支），清理异常经 `ArtifactReaderFailure.cleanupObservation` 归一后包成 `ProviderCleanupError("rea", ...)`（`函数：#closeOwnedResources 偏移：+13~+23`）。
 
 ### 6.1 状态机
 
@@ -345,7 +347,7 @@ stateDiagram-v2
 | 声明的深度操作 | `#declaredOperations`，注册期冻结 | 字符串码点序（`函数：constructor 偏移：+42`） | 未绑定时 `unboundOperationError`（`target_unsupported` 或 `provider_unavailable`） | 否 |
 | 辅助 provider | 3 条 `LazyAnalysisProvider` 声明 | **无排序含义**；顺序只影响 `CompositeProvider` 内部遍历 | 执行期 `AnalysisCapabilityUnavailableError`（能力不可用） | 与深度族正交，无「回退」概念 |
 | 辅助 operation 冲突 | `assertDisjoint` + 跨族检查 | 集合语义 | 构造期 `TypeError`（进程起不来） | 否，且不可能：装配即失败 |
-| bundle resource | `createBundleResourceFactory` | 按 root 不按 profile | `Result<..., AnalysisError>`；关闭失败进 `#pendingBundleResourceCleanup` | 否 |
+| bundle resource | `src/composition/bundleResources.ts 函数：createBundleResourceFactory` | 按 root 不按 profile | `Result<..., AnalysisError>`；关闭失败进 `#pendingBundleResourceCleanup` | 否 |
 | 可选观测端口 | `loadOptionalObservationProviders` 五个 key + `fridaInstrumentation` | 无（对象字段） | `OptionalProviderLoadFailure` → `optionalProviderUnavailable` 抛错 | **允许「不加载」**，但从不跨端口替代 |
 | CLI 直连路径 | `runAnalysis` / `runProviderAnalysis`（`src/application/DirectAnalysis.ts`） | 复用 session 的路由，不另立候选 | 与 MCP 同形；`cliError` 投影 `AnalysisError` | 否（只走 `previewTarget`→`openResolvedTarget`） |
 
@@ -391,87 +393,87 @@ stateDiagram-v2
 ## 源码索引
 
 ```
-src/application/binary/AnalysisProviderRegistry.ts:AnalysisProviderRegistry:105
-src/application/binary/AnalysisProviderRegistry.ts:constructor:130
-src/application/binary/AnalysisProviderRegistry.ts:declaredOperations:265
-src/application/binary/AnalysisProviderRegistry.ts:candidates:270
-src/application/binary/AnalysisProviderRegistry.ts:#discoverCandidates:341
-src/application/binary/AnalysisProviderRegistry.ts:select:396
-src/application/binary/AnalysisProviderRegistry.ts:#selectTarget:468
-src/application/binary/AnalysisProviderRegistry.ts:unboundOperationError:549
-src/application/binary/AnalysisProviderRegistry.ts:#selectConcrete:570
-src/application/binary/AnalysisProviderRegistry.ts:#selectAutomatically:638
-src/application/binary/AnalysisProviderRegistry.ts:selectedResult:794
-src/application/binary/AnalysisProviderRegistry.ts:selectionError:838
-src/application/binary/AnalysisProviderRegistry.ts:candidateRejections:867
-src/application/binary/AnalysisProviderRegistry.ts:providerInspectionFailure:901
-src/application/binary/AnalysisProviderRegistry.ts:closeOwnedResources:205
-src/application/binary/AnalysisProviderRegistry.ts:hasPendingOwnedResources:192
+src/application/binary/AnalysisProviderRegistry.ts:AnalysisProviderRegistry:129
+`src/application/binary/AnalysisProviderRegistry.ts:constructor:151`
+src/application/binary/AnalysisProviderRegistry.ts:declaredOperations:161
+`src/application/binary/AnalysisProviderRegistry.ts:candidates:113`
+`src/application/binary/AnalysisProviderRegistry.ts:#discoverCandidates:376`
+`src/application/binary/AnalysisProviderRegistry.ts:select:454`
+`src/application/binary/AnalysisProviderRegistry.ts:#selectTarget:518`
+`src/application/binary/AnalysisProviderRegistry.ts:unboundOperationError:593`
+`src/application/binary/AnalysisProviderRegistry.ts:#selectConcrete:614`
+`src/application/binary/AnalysisProviderRegistry.ts:#selectAutomatically:689`
+src/application/binary/AnalysisProviderRegistry.ts:selectedResult:856
+src/application/binary/AnalysisProviderRegistry.ts:selectionError:910
+`src/application/binary/AnalysisProviderCandidateDiagnostics.ts:candidateRejections:27`
+src/application/binary/AnalysisProviderRegistry.ts:providerInspectionFailure:956
+`src/application/binary/AnalysisProviderRegistry.ts:closeOwnedResources:235`
+`src/application/binary/AnalysisProviderRegistry.ts:hasPendingOwnedResources:213`
 src/application/binary/SessionProviderRouter.ts:SessionProviderRoute:24
-src/application/binary/SessionProviderRouter.ts:SessionProviderRouter:37
-src/application/binary/SessionProviderRouter.ts:selectable:45
-src/application/binary/SessionProviderRouter.ts:resolve:84
-src/application/binary/SessionProviderRouter.ts:unboundOperationError:115
-src/application/binary/SessionProviderRouter.ts:selectableRoute:129
-src/application/binary/SessionProviderRouter.ts:emptyClient:167
-src/application/binary/SessionProviderRouter.ts:emptyProviderIdentity:192
-src/application/binary/SessionProviderRouter.ts:assertDisjoint:203
-src/application/binary/BinarySessionComposition.ts:composeBinarySession:12
-src/application/binary/BinarySessionOpen.ts:resolveSessionTarget:110
-src/application/binary/BinarySessionOpen.ts:validateResolvedSessionTarget:127
-src/application/binary/BinarySessionOpen.ts:sameSessionTarget:146
-src/application/binary/BinarySessionOpen.ts:validateSnapshot:168
-src/application/binary/BinarySession.ts:BinarySession:158
-src/application/binary/BinarySession.ts:SessionBinding:84
-src/application/binary/BinarySession.ts:#tryRetainedFastPath:357
-src/application/binary/BinarySession.ts:providerIdentity:378
-src/application/binary/BinarySession.ts:open:488
-src/application/binary/BinarySession.ts:#openWithinTransition:563
-src/application/binary/BinarySession.ts:withAdmittedExternalMutation:728
-src/application/binary/BinarySession.ts:close:816
-src/application/binary/BinarySession.ts:#closeActive:855
-src/application/binary/BinarySession.ts:#retryPendingBundleResourceCleanup:923
-src/application/binary/BinarySession.ts:#retireClient:956
-src/application/binary/BinarySession.ts:#retryPendingCleanup:974
-src/application/binary/BinarySession.ts:#currentRoute:1369
-src/application/binary/BinarySession.ts:#serialize:1373
-src/application/binary/BinarySessionRecords.ts:BinarySessionRecords:70
-src/application/binary/AnalysisSnapshotCache.ts:AnalysisSnapshotCache:97
-src/application/binary/AnalysisSnapshotCache.ts:matches:105
-src/application/binary/AnalysisSnapshotCache.ts:select:120
-src/application/binary/AnalysisProviderEvaluation.ts:evaluateAnalysisProviderCandidate:31
-src/application/binary/AnalysisProviderEvaluation.ts:rejectedProfile:135
-src/composition/binary.ts:createBinarySession:28
+src/application/binary/SessionProviderRouter.ts:SessionProviderRouter:38
+`src/application/binary/SessionProviderRouter.ts:selectable:46`
+`src/application/binary/SessionProviderRouter.ts:resolve:94`
+`src/application/binary/SessionProviderRouter.ts:unboundOperationError:175`
+src/application/binary/SessionProviderRouter.ts:selectableRoute:189
+src/application/binary/SessionProviderRouter.ts:emptyClient:230
+src/application/binary/SessionProviderRouter.ts:emptyProviderIdentity:255
+src/application/binary/SessionProviderRouter.ts:assertDisjoint:266
+src/application/binary/BinarySessionComposition.ts:composeBinarySession:13
+src/application/binary/BinarySessionOpen.ts:resolveSessionTarget:105
+src/application/binary/BinarySessionOpen.ts:validateResolvedSessionTarget:122
+src/application/binary/BinarySessionOpen.ts:sameSessionTarget:141
+src/application/binary/BinarySessionOpen.ts:validateSnapshot:165
+src/application/binary/BinarySession.ts:BinarySession:212
+src/application/binary/BinarySession.ts:SessionBinding:139
+`src/application/binary/BinarySession.ts:#tryRetainedFastPath:408`
+`src/application/binary/BinarySession.ts:providerIdentity:427`
+`src/application/binary/BinarySession.ts:open:506`
+`src/application/binary/BinarySession.ts:#openWithinTransition:615`
+`src/application/binary/BinarySession.ts:withAdmittedExternalMutation:789`
+`src/application/binary/BinarySession.ts:close:927`
+`src/application/binary/BinarySession.ts:#closeActive:1152`
+`src/application/binary/BinarySession.ts:#retryPendingBundleResourceCleanup:1223`
+`src/application/binary/BinarySession.ts:#retireClient:1256`
+`src/application/binary/BinarySession.ts:#retryPendingCleanup:1275`
+`src/application/binary/BinarySession.ts:#currentRoute:1980`
+`src/application/binary/BinarySession.ts:#serialize:1984`
+src/application/binary/BinarySessionRecords.ts:BinarySessionRecords:97
+src/application/binary/AnalysisSnapshotCache.ts:AnalysisSnapshotCache:276
+`src/application/binary/AnalysisSnapshotCache.ts:matches:295`
+`src/application/binary/AnalysisSnapshotCache.ts:select:319`
+src/application/binary/AnalysisProviderEvaluation.ts:evaluateAnalysisProviderCandidate:44
+src/application/binary/AnalysisProviderEvaluation.ts:rejectedProfile:177
+src/composition/binary.ts:createBinarySession:33
 src/composition/binary.ts:composeDeepBinarySession:55
-src/composition/binary.ts:createBundleResourceFactory:95
-src/composition/binary.ts:createManagedBinarySession:136
-src/composition/binary.ts:createArtifactBinarySession:142
-src/composition/binary.ts:createNativeBinarySession:163
-src/composition/auxiliaryAnalysisProviders.ts:auxiliaryAnalysisProviderDeclarations:20
-src/composition/optionalObservationProviders.ts:loadOptionalObservationProviders:69
-src/application/OptionalObservationProviders.ts:OptionalObservationProviders:9
-src/application/OptionalObservationProviders.ts:optionalProviderUnavailable:38
-src/application/AnalysisProvider.ts:AnalysisProviderCandidate:338
-src/application/AnalysisProvider.ts:AnalysisProvider:276
-src/application/AnalysisProvider.ts:ProviderIdentity:207
+`src/composition/bundleResources.ts:createBundleResourceFactory:8:23`
+src/composition/binary.ts:createManagedBinarySession:114
+src/composition/artifactSession.ts:createArtifactBinarySession:11
+src/composition/binary.ts:createNativeBinarySession:120
+src/composition/auxiliaryAnalysisProviders.ts:auxiliaryAnalysisProviderDeclarations:35
+src/composition/optionalObservationProviders.ts:loadOptionalObservationProviders:90
+`src/ports/OptionalObservationProviders.ts:OptionalObservationProviders:9`
+`src/ports/OptionalObservationProviders.ts:optionalProviderUnavailable:38`
+`src/ports/AnalysisProvider.ts:AnalysisProviderCandidate:502`
+`src/ports/AnalysisProvider.ts:AnalysisProvider:437`
+`src/ports/AnalysisProvider.ts:ProviderIdentity:347`
 src/domain/analysisProfile.ts:analysisProfileSchema:20
-src/domain/analysisProfile.ts:analysisProfilesEqual:55
-src/domain/analysisSnapshot.ts:snapshotMatchesTarget:434
-src/domain/analysisSnapshot.ts:snapshotMatchesProfile:450
-src/domain/analysisSnapshot.ts:analysisQueryId:580
-src/domain/providerSelectionError.ts:ProviderSelectionError:41
+src/domain/analysisProfile.ts:analysisProfilesEqual:64
+src/domain/analysisSnapshot.ts:snapshotMatchesTarget:455
+src/domain/analysisSnapshot.ts:snapshotMatchesProfile:462
+src/domain/analysisSnapshot.ts:analysisQueryId:671
+src/domain/providerSelectionError.ts:ProviderSelectionError:47
 src/domain/providerSelectionError.ts:ProviderSelectionFailureReason:9
 src/domain/unicodeCodePointOrder.ts:compareUnicodeCodePoints:2
-src/contracts/providerSelection.ts:analysisProviderIdSchema:4
-src/contracts/providerSelection.ts:PROVIDER_REJECTION_CODES:19
-src/main/eagerRuntime.ts:runEager:27
-src/providers/AnalysisClientCleanup.ts:closeAnalysisClient:10
-src/application/DirectAnalysisCleanup.ts:withSessionCleanup:11
-src/application/DirectAnalysisCleanup.ts:directAnalysisCleanupFailure:34
-src/application/DirectAnalysisCleanup.ts:managedAnalysisCleanupFailure:70
-src/process/OwnedLease.ts:acquireOwnedLease:56
-src/process/HopperLease.ts:acquireHopperTargetLease:17
-src/artifacts/AnalysisCleanupLease.ts:AnalysisCleanupLease:7
+`src/domain/providerSelection.ts:analysisProviderIdSchema:4`
+`src/domain/providerSelection.ts:PROVIDER_REJECTION_CODES:27`
+src/main/eagerRuntime.ts:runEager:29
+src/providers/AnalysisClientCleanup.ts:closeAnalysisClient:11
+src/application/DirectAnalysisCleanup.ts:withSessionCleanup:93
+src/application/DirectAnalysisCleanup.ts:directAnalysisCleanupFailure:125
+src/application/DirectAnalysisCleanup.ts:managedAnalysisCleanupFailure:171
+src/process/OwnedLease.ts:acquireOwnedLease:101
+`src/hopper/HopperLease.ts:acquireHopperTargetLease:20`
+`src/resources/AnalysisCleanupLease.ts:AnalysisCleanupLease:8`
 ```
 
 ## 相关篇
