@@ -73,7 +73,7 @@ for f in docs/runbook/*.md; do awk '/^```/{c++} END{print FILENAME, c, (c%2==0?"
 | `docs/runbook/02-CLI使用.md` | 319 | 10（配平） | 75 | 53 | 9 |
 | `docs/runbook/03-MCP使用.md` | 335 | 12（配平） | 73 | 53 | 3 |
 | 合计（四篇） | 1056 | 28 | 253 | 138 | 27 |
-| `docs/agent/memory/2026-12/2026-12-13-runbook-compile-use.md`（本台账，含 §14 Git 台账） | 175 | 10（配平） | 12 | 9 | 0 |
+| `docs/agent/memory/2026-12/2026-12-13-runbook-compile-use.md`（本台账，含 §14 Git 台账） | 176 | 10（配平） | 12 | 10 | 0 |
 
 自检终态：`anchors checked: 138; problems: 0` / `links checked: 27; broken: 0` / `literal tool count violations: 0` / `paths checked: 151; missing: 0; listed external: 16`。环境变量名 63 个，仓库中缺失 0 个。既有源码阅读库不受影响：`anchor-check` = `docs: 28 issues: 0`，`link-check` = `files: 28 broken links: 0 pending prefixes: 0 naming conflicts: 0`。
 
@@ -171,5 +171,6 @@ git push origin adrian
 ```
 
 - push 后终态：`git status -sb` = `## adrian...origin/adrian`（0 ahead）；`git ls-remote --heads origin adrian` = `fa97ad48c284b236fcd41cecce1f48b23c8fd084`。工作区干净。
+- 本台账自身随后又有一次只改文档的补充提交（subject：`docs(memory): ledger the runbook push and gate scope`），记录门禁扫描范围与修正；与 `fa97ad48c2` 一起推上 `origin/adrian`。
 - 只推了 `origin`（fork：`adrian9778/rea`）。`upstream`（`morluto/rea`）未动，未开 PR——开 PR 属另一个动作，需要单独指令。
 - 未做的门禁（遗留）：`npm run check:fast`、`npm run docs:check`、`npm run docs:build && npm run verify:docs:routes` 都没跑（无 `node_modules`/`dist`）。要证明这两次 push 不破 CI，请在装好依赖的机器上跑 §12 的 D 组命令。
