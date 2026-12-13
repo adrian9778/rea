@@ -146,7 +146,7 @@ npm run docs:build && npm run verify:docs:routes && npm run docs:check
 
 ## 13 遗留与后续
 
-- **未执行的验证（诚实交代）**：本 checkout 无 `dist/`，未 build ⇒ runbook 里的 CLI/MCP 命令串与报错文案取自源码与仓库文档，未在真实进程里跑过；D 组命令（`docs:build`/`verify:docs:routes`/`docs:check`）留给用户执行。
+- **未执行的验证（诚实交代）**：本 checkout 无 `dist/`，未 build ⇒ runbook 里的 CLI/MCP 命令串与报错文案取自源码与仓库文档，未在真实进程里跑过；G 组命令（`docs:build`/`verify:docs:routes`/`docs:check`）留给用户执行。
 - 未解决项：runbook 未写「每个命令逐一的一句话用途」——数量随版本变，权威出处是 `rea --help` 与生成物 `docs/public/product-catalog.json`。
 - 设计决定：`docs/runbook/` 不登记进 `docs/.vitepress/documentation.ts`（与 `docs/adrian/` 同级先例）；要上站点需同时改 `documentationSections` 与 `docs/README.md`（口径 `docs/development/documentation.md:38-45`），之后跑 `verify:docs:routes`。
 - 清理：删除未跟踪的临时锚点探针目录 `.anchor-probe/`（其内容已消费，且违反「临时件不落工作区根」）。
@@ -182,7 +182,7 @@ git push origin adrian
 #    ba5e4b5ce0..fa97ad48c2  adrian -> adrian   （fast-forward，exit 0）
 ```
 
-- push 后终态：`git status -sb` = `## adrian...origin/adrian`（0 ahead）；`git ls-remote --heads origin adrian` = `fa97ad48c284b236fcd41cecce1f48b23c8fd084`。工作区干净。
+- 第一次 push 后终态：`git status -sb` = `## adrian...origin/adrian`（0 ahead）；`git ls-remote --heads origin adrian` = `fa97ad48c284b236fcd41cecce1f48b23c8fd084`。工作区干净。
 - 本台账自身还有后续只改文档的补充提交（记录门禁扫描范围、校正本表自计数）。取当前清单的配方：`git log --oneline -- docs/agent/memory/2026-12/2026-12-13-runbook-compile-use.md`。所有提交都是 fast-forward 推到 `origin/adrian`，第一个带 runbook 的提交固定为 `fa97ad48c2`。
 - 只推了 `origin`（fork：`adrian9778/rea`）。`upstream`（`morluto/rea`）未动，未开 PR——开 PR 属另一个动作，需要单独指令。
-- 未做的门禁（遗留）：`npm run check:fast`、`npm run docs:check`、`npm run docs:build && npm run verify:docs:routes` 都没跑（无 `node_modules`/`dist`）。要证明这两次 push 不破 CI，请在装好依赖的机器上跑 §12 的 D 组命令。
+- 未做的门禁（遗留）：`npm run check:fast`、`npm run docs:check`、`npm run docs:build && npm run verify:docs:routes` 都没跑（无 `node_modules`/`dist`）。要证明这两次 push 不破 CI，请在装好依赖的机器上跑 §12 的 G 组命令（Git 终态用 §12 的 F 组现取，别照本节抄 commit 号）。
